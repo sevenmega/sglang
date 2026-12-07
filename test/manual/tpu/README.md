@@ -5,6 +5,10 @@ Sophgo SG2260E TPU (the real `"tpu"` torch device provided by `torch_tpu`).
 They are **not** part of the automated pytest suite — they require a physical
 TPU and a local model checkout, and are run by hand during bring-up / debugging.
 
+DeepSeek-V4-Flash-FP8 (PP=8 over all eight boards) has its own layer-level and
+op-level suites, with run commands, in
+[`DSV4_TESTING.md`](./DSV4_TESTING.md).
+
 The guiding idea: **HF `transformers` on CPU is the golden reference.** SGLang's
 CPU engine can't run on this host (it hard-depends on a compiled `sgl_kernel`),
 so every TPU result is validated against a stock HF `transformers` run in
@@ -44,7 +48,7 @@ TPU scripts (`tpu_*.py`) additionally need:
 | Script | Device | Purpose |
 |---|---|---|
 | `cpu_ref.py` | CPU | Golden reference: greedy 16-token generation for `"The capital of France is"`. Prints token ids + text. |
-| `tpu_lp16.py` | TPU | Same greedy generation through an `sgl.Engine` on the TPU. Compare its ids against `cpu_ref.py`. |
+| `tpu_run.py` | TPU | Same greedy generation through an `sgl.Engine` on the TPU. Compare its ids against `cpu_ref.py`. |
 | `cpu_tie.py` | CPU | Probes the last-token logprobs of `Italy` vs `France` at the known bf16-tie decode step (the point where TPU and CPU greedy paths legitimately diverge). |
 | `tpu_tie.py` | TPU | Same logprob probe on the TPU (via `token_ids_logprob`, since `top_logprobs_num`/topk is unimplemented on-device). Confirms the divergence is a genuine bf16 tie, not a bug. |
 | `cpu_layer_dump.py` | CPU | Dumps one Qwen3 decoder layer's inputs + output (via forward hooks) to `/tmp/layer_ref.pt` as the per-layer golden reference. |
@@ -61,7 +65,7 @@ python test/manual/tpu/cpu_ref.py
 
 # TPU end-to-end
 source test/manual/tpu/tpu_env.sh
-python test/manual/tpu/tpu_lp16.py
+USE_PPL=0 python test/manual/tpu/tpu_run.py
 ```
 
 The first ~5 tokens match; the paths then diverge at a genuine bf16 logit tie
