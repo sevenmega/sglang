@@ -1,0 +1,562 @@
+"""TPU-safe replacements for the parts of the HF DeepSeek-V4 reference that the
+SG2260E backend cannot execute as written.
+
+Everything here keeps the reference *math*; only the lowering changes. The
+patterns that force a replacement, all measured on the board:
+
+* `scatter_` and `one_hot` are not implemented / need an int64 the backend does
+  not have;
+* `torch.sort` sorts descending, so ordering-dependent code cannot use it;
+* every matmul with ndim >= 3 returns garbage (any batch shape, either operand
+  order, no abort) and fp32 matmul returns all-NaN (2-D included, `F.linear`
+  too), so matmuls are reduced to bf16 2-D ones by `_fix_matmul`;
+* mixing dtypes in add/sub/mul/div returns garbage (`fp32 * bf16` off by 1e1,
+  `fp16 * bf16` peaks at 1e38), so pairs are promoted first by `_fix_promote`;
+* `softmax(x, dim=k)` ignores `k` and normalizes the LAST axis instead, for any
+  tensor and any dtype (`dim=-1` is exact). The compressor gate softmaxes over
+  dim=2 of [B, window, 2*rate, head_dim], so every compressed KV came out wrong.
+* `pow` and `square` return 0 for every negative base (`(-3.0).pow(2) == 0`),
+  so each RMSNorm's variance came out short and the normed tensors were scaled
+  by the wrong per-row factor.
+* `torch.stack` of 32+ device tensors mixes up the copies and 64 crashes; batch
+  assembly uses a preallocated buffer instead.
+"""
+import os
+
+import torch
+import torch.nn.functional as F
+from transformers.models.deepseek_v4 import modeling_deepseek_v4 as hf
+
+# Host->device copies on this backend are asynchronous and the device tensor does
+# not keep its host source alive: if the CPU staging tensor is freed before the
+# DMA completes the device reads freed memory. Observed as run-to-run-changing
+# garbage (cos 0.99 vs 0.03 for identical prefills). Every host tensor handed to
+# a device copy is registered here and released only after `release()` (called
+# after a synchronize) or at process exit.
+_KEEPALIVE = []
+
+# Copies are also not reliably ordered against compute: a copy issued on the copy
+# path and a kernel reading the destination can race, so the kernel sees the
+# previous contents of the buffer. For the tiny host-staged tensors here we copy
+# and wait.
+_SYNC_STAGE = os.environ.get("DSV4_SYNC_STAGE", "1") == "1"
+
+
+def _stage(host_tensor, device):
+    _KEEPALIVE.append(host_tensor)
+    out = host_tensor.to(device)
+    if _SYNC_STAGE:
+        torch.tpu.synchronize()
+    return out
+
+
+def release():
+    _KEEPALIVE.clear()
+
+
+def _fix_softmax(original):
+    """Normalize over the requested axis; the backend always uses the last one.
+
+    Measured on the board: `softmax(x, dim=2)` on a 4-D tensor returns the
+    last-axis softmax (maxdiff 0.88 against the host), finite or with `-inf`
+    entries, fp32 or native dtype. Moving the requested axis last and calling
+    the backend's (exact) `dim=-1` path gives 1.5e-7.
+    """
+
+    def softmax(input, dim=None, *args, **kwargs):
+        if isinstance(input, torch.Tensor) and input.device.type in ("tpu", "privateuseone") and dim is not None:
+            ndim = input.dim()
+            axis = dim % ndim
+            if axis != ndim - 1:
+                moved = input.transpose(axis, -1).contiguous()
+                out = original(moved, ndim - 1, *args, **kwargs)
+                return out.transpose(axis, -1).contiguous()
+        return original(input, dim, *args, **kwargs)
+
+    return softmax
+
+
+def _rotary_forward(self, x, position_ids, layer_type=None):
+    # The reference runs `inv_freq @ position_ids`, a (1, rope/2) x (1, S) matmul
+    # whose K=1 crashes the device matmul. It is tiny, so evaluate on the host.
+    inv_freq = getattr(self, f"{layer_type}_inv_freq").float().cpu()
+    scaling = getattr(self, f"{layer_type}_attention_scaling")
+    pid = position_ids.detach().float().cpu()
+    freqs = (inv_freq[None, :, None] * pid[:, None, :]).transpose(1, 2)
+    cos = _stage((freqs.cos() * scaling).to(x.dtype), x.device)
+    sin = _stage((freqs.sin() * scaling).to(x.dtype), x.device)
+    return cos, sin
+
+
+def _grouped_linear_forward(self, x):
+    input_shape = x.shape[:-2]
+    hidden_dim = x.shape[-1]
+    # The reference does one `bmm`; on device a per-group 2-D matmul against a
+    # pre-transposed contiguous weight is the reliable form (fp32 transposed
+    # operands assert, and batching G=8 groups trips the same path).
+    wt = getattr(self, "_tpu_wt", None)
+    if wt is None or wt.dtype != self.weight.dtype or wt.device != self.weight.device:
+        wt = self.weight.view(self.n_groups, -1, hidden_dim).transpose(1, 2).contiguous()
+        self._tpu_wt = wt
+    xg = x.reshape(-1, self.n_groups, hidden_dim)
+    y = torch.stack([xg[:, g] @ wt[g] for g in range(self.n_groups)], dim=1)
+    return y.reshape(*input_shape, self.n_groups, -1)
+
+
+def _mix_streams(comb, hidden_states):
+    # `comb.T @ hidden_states` over the hc_mult stream axis (hc_mult is 2..8, so a
+    # matmul here is a tiny-K contraction that either aborts or reads
+    # uninitialized memory on device). Broadcasting the multiply is exact and
+    # stable for every hc_mult.
+    dtype = hidden_states.dtype
+    ct = comb.to(dtype).transpose(-1, -2).unsqueeze(-1)
+    return (ct * hidden_states.unsqueeze(-3)).sum(-2)
+
+
+def _decoder_forward(self, hidden_states, input_ids=None, **kwargs):
+    # Identical to the reference except the H x H stream mix, which the reference
+    # writes as a 4-D matmul with K = hc_mult (4) - a shape that aborts on device.
+    dtype = hidden_states.dtype
+    post, comb, collapsed = self.attn_hc(hidden_states)
+    attn_output, _ = self.self_attn(self.input_layernorm(collapsed), **kwargs)
+    hidden_states = post.to(dtype).unsqueeze(-1) * attn_output.unsqueeze(-2) + _mix_streams(
+        comb, hidden_states
+    )
+    post, comb, collapsed = self.ffn_hc(hidden_states)
+    mlp_output = self.mlp(self.post_attention_layernorm(collapsed), input_ids=input_ids)
+    return post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + _mix_streams(
+        comb, hidden_states
+    )
+
+
+def _experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    # The reference builds a one-hot mask on device and iterates `nonzero` hits.
+    # Neither works here, so the (tiny) routing table is read on the host and the
+    # device only does gather / two GEMMs / index_add, as in the reference.
+    final = torch.zeros_like(hidden_states)
+    dev = hidden_states.device
+    # The tpudnn topk kernel is still in flight when `.cpu()` is issued (no
+    # implicit wait), and the read then returns allocator poison (0x08080808)
+    # as expert ids. Wait for the kernel before reading the routing table.
+    torch.tpu.synchronize()
+    idx_host = top_k_index.detach().cpu().tolist()
+    weights_host = top_k_weights.detach().float().cpu()
+    per_expert = {}
+    for tok, row in enumerate(idx_host):
+        for slot, e in enumerate(row):
+            per_expert.setdefault(int(e), []).append((tok, slot))
+    # The host->device copy is asynchronous and the device tensor does not keep
+    # its source alive, so the host staging tensors must stay referenced for the
+    # whole iteration or the DMA reads freed memory (observed as garbage longs).
+    for e, pairs in per_expert.items():
+        tok_host = torch.tensor([p[0] for p in pairs], dtype=torch.long)
+        slot_host = torch.tensor([p[1] for p in pairs], dtype=torch.long)
+        tok = tok_host.to(dev)
+        rows = hidden_states.index_select(0, tok)
+        current = self._apply_gate(F.linear(rows, self.gate_up_proj[e]))
+        scale = weights_host.index_select(0, tok_host).gather(1, slot_host.unsqueeze(1))
+        current = F.linear(current, self.down_proj[e]) * scale.to(dev)
+        final.index_add_(0, tok, current.to(final.dtype))
+    return final
+
+
+def _hc_forward(self, hidden_streams):
+    hc = self.hc_mult
+    flat = self.input_norm(hidden_streams.flatten(start_dim=2).float())
+    # `F.linear` on an fp32 weight hands the device a transposed view, and the
+    # fp32 matmul path asserts unless the transposed operand is materialized
+    # (`linear_probe.py`: mm_f32 rc=255, mm_f32_contig ok). The fn matrix is tiny.
+    pre_w, post_w, comb_w = (flat @ self.fn.float().t().contiguous()).split(
+        [hc, hc, hc * hc], dim=-1
+    )
+    pre_b, post_b, comb_b = self.base.split([hc, hc, hc * hc])
+    pre_scale, post_scale, comb_scale = self.scale.unbind(0)
+
+    pre = torch.sigmoid(pre_w * pre_scale + pre_b) + self.hc_eps
+    post = 2 * torch.sigmoid(post_w * post_scale + post_b)
+    comb_logits = comb_w.view(*comb_w.shape[:-1], hc, hc) * comb_scale + comb_b.view(hc, hc)
+    comb = torch.softmax(comb_logits, dim=-1) + self.hc_eps
+    comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
+    for _ in range(self.hc_sinkhorn_iters - 1):
+        comb = comb / (comb.sum(dim=-1, keepdim=True) + self.hc_eps)
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
+    collapsed = (pre.unsqueeze(-1) * hidden_streams).sum(dim=2).to(hidden_streams.dtype)
+    return post, comb, collapsed
+
+
+def _hc_head_forward(self, x):
+    flat = self.input_norm(x.flatten(2).float())
+    mixes = flat @ self.hc_fn.float().t().contiguous()
+    pre = torch.sigmoid(mixes * self.hc_scale.float() + self.hc_base.float()) + self.eps
+    return (pre.unsqueeze(-1) * x).sum(dim=2).to(x.dtype)
+
+
+def _indexer_scorer_forward(self, q, compressed_kv, hidden_states):
+    # Same fp32-transpose constraint as the mHC mix: materialize the transposed
+    # key matrix before the fp32 matmul.
+    scores = torch.matmul(q.float(), compressed_kv.float().transpose(-1, -2).contiguous().unsqueeze(1))
+    scores = F.relu(scores) * self.softmax_scale
+    weights = self.weights_proj(hidden_states).float() * self.weights_scaling
+    return (scores * weights.unsqueeze(-1)).sum(dim=2)
+
+
+def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx):
+    # Reference forward with the score-masking / top-k tail evaluated on the host.
+    # On device `torch.where(mask, full_like(x, -1), x)` returns -8388608 for the
+    # sentinel and occasionally drops valid picks, and `topk` over masked scores
+    # disagrees with CPU. The tensors are [B, S, T] with T <= seq/4, so this is
+    # cheap. Returns a CPU int64 tensor of indices (-1 = invalid).
+    batch, seq_len, _ = hidden_states.shape
+    cache_layer = past_key_values.layers[layer_idx] if past_key_values is not None else None
+    kv = self.kv_proj(hidden_states)
+    gate = self.gate_proj(hidden_states)
+
+    if cache_layer is None:
+        usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
+        chunk_kv, chunk_gate, first_window_position = kv[:, :usable], gate[:, :usable], 0
+    else:
+        chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
+            "indexer", kv, gate
+        )
+
+    if chunk_kv.shape[1] > 0:
+        n_windows = chunk_kv.shape[1] // self.compress_rate
+        ratio = self.compress_rate
+        chunk_kv = chunk_kv.view(batch, n_windows, ratio, -1)
+        chunk_gate = chunk_gate.view(batch, n_windows, ratio, -1) + self.position_bias
+
+        new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, self.head_dim))
+        new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, self.head_dim), float("-inf"))
+        new_kv[:, :, ratio:] = chunk_kv[..., self.head_dim :]
+        new_gate[:, :, ratio:] = chunk_gate[..., self.head_dim :]
+        if n_windows > 1:
+            new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, : self.head_dim]
+            new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, : self.head_dim]
+        if cache_layer is not None:
+            prior_kv, prior_gate = cache_layer.update_overlap_state(
+                "indexer", chunk_kv, chunk_gate, self.head_dim
+            )
+            if prior_kv is not None:
+                new_kv[:, 0, :ratio] = prior_kv.to(new_kv.dtype)
+                new_gate[:, 0, :ratio] = prior_gate.to(new_gate.dtype)
+
+        compressed = self.kv_norm(
+            (new_kv * new_gate.softmax(dim=2, dtype=torch.float32).to(new_kv.dtype)).sum(dim=2)
+        )
+        positions = torch.arange(n_windows, device=compressed.device)
+        positions = positions * self.compress_rate + first_window_position
+        positions = positions.unsqueeze(0).expand(batch, -1)
+        cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
+        compressed = hf.apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+    else:
+        compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
+
+    compressed_kv = (
+        compressed if cache_layer is None else cache_layer.update_compressor_states("indexer", compressed)
+    )
+
+    cos_q, sin_q = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
+    q = self.q_b_proj(q_residual).view(batch, seq_len, -1, self.head_dim).transpose(1, 2)
+    q = hf.apply_rotary_pos_emb(q, cos_q, sin_q).transpose(1, 2)
+
+    # Same in-flight-kernel hazard as `_experts_forward`: read the scores only
+    # after the device has produced them.
+    index_scores_dev = self.scorer(q, compressed_kv, hidden_states)
+    torch.tpu.synchronize()
+    index_scores = index_scores_dev.float().cpu()
+    pos_cpu = position_ids.detach().long().cpu()
+    compressed_len = compressed_kv.shape[1]
+    top_k = min(self.index_topk, compressed_len)
+    if compressed_len > 0:
+        causal_threshold = (pos_cpu + 1) // self.compress_rate
+        entry_indices = torch.arange(compressed_len)
+        future_mask = entry_indices.view(1, 1, -1) >= causal_threshold.unsqueeze(-1)
+        index_scores = index_scores.masked_fill(future_mask, float("-inf"))
+        top_k_indices = index_scores.topk(top_k, dim=-1).indices
+        invalid = top_k_indices >= causal_threshold.unsqueeze(-1)
+        return torch.where(invalid, torch.full_like(top_k_indices, -1), top_k_indices).long()
+    return index_scores.topk(top_k, dim=-1).indices.long()
+
+
+def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx):
+    # Copy of the reference with one change: the per-query block bias is built with
+    # `where` instead of `scatter_`, which the backend does not implement.
+    batch, seq_len, _ = hidden_states.shape
+    cache_layer = past_key_values.layers[layer_idx] if past_key_values is not None else None
+    kv = self.kv_proj(hidden_states)
+    gate = self.gate_proj(hidden_states)
+
+    if cache_layer is None:
+        usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
+        chunk_kv, chunk_gate, first_window_position = kv[:, :usable], gate[:, :usable], 0
+    else:
+        chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
+            "compressor", kv, gate
+        )
+
+    if chunk_kv.shape[1] > 0:
+        n_windows = chunk_kv.shape[1] // self.compress_rate
+        ratio = self.compress_rate
+        chunk_kv = chunk_kv.view(batch, n_windows, ratio, -1)
+        chunk_gate = chunk_gate.view(batch, n_windows, ratio, -1) + self.position_bias
+
+        new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, self.head_dim))
+        new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, self.head_dim), float("-inf"))
+        new_kv[:, :, ratio:] = chunk_kv[..., self.head_dim :]
+        new_gate[:, :, ratio:] = chunk_gate[..., self.head_dim :]
+        if n_windows > 1:
+            new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, : self.head_dim]
+            new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, : self.head_dim]
+        if cache_layer is not None:
+            prior_kv, prior_gate = cache_layer.update_overlap_state(
+                "compressor", chunk_kv, chunk_gate, self.head_dim
+            )
+            if prior_kv is not None:
+                new_kv[:, 0, :ratio] = prior_kv.to(new_kv.dtype)
+                new_gate[:, 0, :ratio] = prior_gate.to(new_gate.dtype)
+
+        compressed = self.kv_norm(
+            (new_kv * new_gate.softmax(dim=2, dtype=torch.float32).to(new_kv.dtype)).sum(dim=2)
+        )
+        positions = torch.arange(n_windows, device=compressed.device)
+        positions = positions * self.compress_rate + first_window_position
+        positions = positions.unsqueeze(0).expand(batch, -1)
+        cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
+        compressed = hf.apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+    else:
+        compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
+
+    if cache_layer is not None:
+        compressed = cache_layer.update_compressor_states("compressor", compressed)
+    compressed_kv = compressed.unsqueeze(1)
+
+    # The indexer returns its picks as a CPU int64 tensor.
+    top_k_indices = self.indexer(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
+    compressed_len = compressed_kv.shape[2]
+    valid = top_k_indices >= 0
+    safe_indices = torch.where(valid, top_k_indices, torch.full_like(top_k_indices, compressed_len))
+    # `scatter_` is unimplemented on device; the bias is [B,1,S,T+1] and built on
+    # the host from the (small) index tensor, then moved over.
+    host_bias = torch.full(
+        (batch, 1, seq_len, compressed_len + 1), float("-inf"), dtype=compressed_kv.dtype
+    )
+    host_bias.scatter_(-1, safe_indices.unsqueeze(1), 0.0)
+    block_bias = _stage(host_bias, compressed_kv.device)
+    return compressed_kv, block_bias[..., :compressed_len]
+
+
+def _sqrt_softplus(x):
+    # `aten::softplus` is unimplemented on device; same function, computed from
+    # `exp`/`log1p`, in the stable log1p(exp(-|x|)) form.
+    xf = x.float()
+    sp = torch.clamp_min(xf, 0) + torch.log1p(torch.exp(-xf.abs()))
+    return torch.sqrt(sp).to(x.dtype)
+
+
+def _router_forward(self, hidden_states, input_ids=None):
+    # Copy of the TopK/ Hash router with the softplus replaced. `topk` returns
+    # descending values on device (sort order differs from CPU), which is fine:
+    # indices and weights are gathered consistently.
+    flat = hidden_states.reshape(-1, self.hidden_dim)
+    logits = F.linear(flat, self.weight)
+    scores = _sqrt_softplus(logits) if self.score_fn.__class__.__name__ == "SqrtSoftplusActivation" else self.score_fn(logits)
+    if isinstance(self, hf.DeepseekV4HashRouter):
+        indices = self.tid2eid[input_ids.reshape(-1)].long()
+    else:
+        indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
+    weights = scores.gather(1, indices)
+    weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+    return logits, weights * self.routed_scaling_factor, indices
+
+
+_SOFTMAX_FIXED = False
+_FIX_SOFTMAX = os.environ.get("DSV4_SOFTMAX_FIX", "1") == "1"
+_POW_FIXED = False
+_PROMOTE_FIXED = False
+_MATMUL_FIXED = False
+_DEV_TYPES = ("tpu", "privateuseone")
+
+
+def _promote(x, y):
+    """Cast a mixed-dtype device pair to one dtype before the op.
+
+    Measured on the board: `fp32 * bf16` (and add/sub/div, either order) reads
+    the operands as if they shared a dtype and returns garbage (`fp16 * bf16`
+    peaks at 1.3e38), while same-dtype arithmetic is exact. Promotion is what
+    PyTorch's own type rules would do, so the result is unchanged on hardware
+    that implements it correctly.
+    """
+    if (
+        isinstance(x, torch.Tensor)
+        and isinstance(y, torch.Tensor)
+        and x.device.type in _DEV_TYPES
+        and y.device.type == x.device.type
+        and x.dtype != y.dtype
+        and x.is_floating_point()
+        and y.is_floating_point()
+    ):
+        dtype = torch.promote_types(x.dtype, y.dtype)
+        if x.dtype != dtype:
+            x = x.to(dtype)
+        if y.dtype != dtype:
+            y = y.to(dtype)
+    return x, y
+
+
+def _fix_binary(name):
+    original = getattr(torch.Tensor, name)
+
+    def op(self, other, *args, **kwargs):
+        a, b = _promote(self, other)
+        return original(a, b, *args, **kwargs)
+
+    return op
+
+
+def _mm2d(a, b):
+    """2-D matmul; fp32 inputs run as bf16 because the fp32 path returns NaN.
+
+    Every fp32 matmul measured on the board comes back all-NaN (2-D or batched,
+    any shape, `mm` or `matmul`, `F.linear` too), while bf16 matches the host to
+    rounding. A bf16 hi/lo split does not help: the device matmul writes its
+    output in bf16, so the 4e-3 output rounding dominates either way, and the
+    operands here are bf16 tensors upcast to fp32 in the first place.
+    """
+    if a.dtype == torch.float32:
+        return a.bfloat16() @ b.bfloat16()
+    return a @ b
+
+
+def _batch_matmul(a, b):
+    """Reduce a batched matmul to the 2-D matmul, which is the only exact path.
+
+    Measured on the board: every matmul with ndim >= 3 returns garbage (either
+    operand order, any batch shape, fp32 or bf16, no abort), while the 2-D form
+    matches the host to bf16 rounding.
+    """
+    bshape = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+    m, k = a.shape[-2], a.shape[-1]
+    kb, n = b.shape[-2], b.shape[-1]
+    shared = all(s == 1 for s in b.shape[:-2])
+    aa = a.expand(*bshape, m, k)
+    bb = b.expand(*bshape, kb, n)
+    if shared:
+        return _mm2d(aa.contiguous().reshape(-1, k),
+                     b.contiguous().reshape(kb, n)).reshape(*bshape, m, n)
+    av = aa.contiguous().reshape(-1, m, k)
+    bv = bb.contiguous().reshape(-1, kb, n)
+    # `torch.stack` of 32+ device tensors returns garbage and 64 crashes, so
+    # the batch is assembled in a preallocated buffer.
+    out = torch.empty(*bshape, m, n, dtype=a.dtype, device=a.device)
+    ov = out.reshape(-1, m, n)
+    for i in range(av.shape[0]):
+        ov[i].copy_(_mm2d(av[i], bv[i]))
+    return out
+
+
+def _fix_matmul(original):
+    def matmul(a, b, *args, **kwargs):
+        if (
+            isinstance(a, torch.Tensor)
+            and isinstance(b, torch.Tensor)
+            and a.device.type in _DEV_TYPES
+            and b.device.type == a.device.type
+            and a.dim() >= 2
+            and b.dim() >= 2
+        ):
+            if max(a.dim(), b.dim()) >= 3:
+                return _batch_matmul(a, b)
+            if a.dtype == torch.float32 and b.dtype == torch.float32:
+                return _mm2d(a, b)
+        return original(a, b, *args, **kwargs)
+
+    return matmul
+
+
+def _fix_matmul_everywhere():
+    global _MATMUL_FIXED
+    if _MATMUL_FIXED:
+        return
+    torch.matmul = _fix_matmul(torch.matmul)
+    torch.Tensor.matmul = _fix_matmul(torch.Tensor.matmul)
+    torch.Tensor.__matmul__ = _fix_matmul(torch.Tensor.__matmul__)
+    torch.bmm = _fix_matmul(torch.bmm)
+    torch.mm = _fix_matmul(torch.mm)
+    _MATMUL_FIXED = True
+
+
+def _fix_promote_everywhere():
+    global _PROMOTE_FIXED
+    if _PROMOTE_FIXED:
+        return
+    for name in ("__add__", "__sub__", "__mul__", "__truediv__",
+                 "__radd__", "__rsub__", "__rmul__", "__rtruediv__"):
+        setattr(torch.Tensor, name, _fix_binary(name))
+    _PROMOTE_FIXED = True
+
+
+def _fix_pow(original):
+    """`x ** 2` as `x * x`; the backend returns 0 for a negative base."""
+
+    def pow_(input, exponent, *args, **kwargs):
+        if (
+            isinstance(input, torch.Tensor)
+            and input.device.type in ("tpu", "privateuseone")
+            and isinstance(exponent, (int, float))
+            and not isinstance(exponent, bool)
+            and exponent == 2
+        ):
+            return input * input
+        return original(input, exponent, *args, **kwargs)
+
+    return pow_
+
+
+def _fix_square(original):
+    def square(input, *args, **kwargs):
+        if isinstance(input, torch.Tensor) and input.device.type in ("tpu", "privateuseone"):
+            return input * input
+        return original(input, *args, **kwargs)
+
+    return square
+
+
+def _fix_softmax_everywhere():
+    # Three separate bindings (`Tensor.softmax`, `torch.softmax`, `F.softmax`),
+    # and HF calls the method form from the unpatched HCA compressor too.
+    global _SOFTMAX_FIXED
+    if _SOFTMAX_FIXED or not _FIX_SOFTMAX:
+        return
+    torch.Tensor.softmax = _fix_softmax(torch.Tensor.softmax)
+    torch.softmax = _fix_softmax(torch.softmax)
+    F.softmax = _fix_softmax(F.softmax)
+    _SOFTMAX_FIXED = True
+
+
+def _fix_pow_everywhere():
+    global _POW_FIXED
+    if _POW_FIXED:
+        return
+    torch.Tensor.pow = _fix_pow(torch.Tensor.pow)
+    torch.pow = _fix_pow(torch.pow)
+    torch.Tensor.square = _fix_square(torch.Tensor.square)
+    torch.square = _fix_square(torch.square)
+    _POW_FIXED = True
+
+
+def apply():
+    _fix_softmax_everywhere()
+    _fix_pow_everywhere()
+    _fix_promote_everywhere()
+    _fix_matmul_everywhere()
+    hf.DeepseekV4RotaryEmbedding.forward = _rotary_forward
+    hf.DeepseekV4GroupedLinear.forward = _grouped_linear_forward
+    hf.DeepseekV4DecoderLayer.forward = _decoder_forward
+    hf.DeepseekV4Experts.forward = _experts_forward
+    hf.DeepseekV4HyperConnection.forward = _hc_forward
+    hf.DeepseekV4HyperHead.forward = _hc_head_forward
+    hf.DeepseekV4IndexerScorer.forward = _indexer_scorer_forward
+    hf.DeepseekV4CSACompressor.forward = _csa_compressor_forward
+    hf.DeepseekV4Indexer.forward = _indexer_forward
+    hf.DeepseekV4TopKRouter.forward = _router_forward
+    hf.DeepseekV4HashRouter.forward = _router_forward
