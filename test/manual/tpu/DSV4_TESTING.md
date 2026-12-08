@@ -33,6 +33,63 @@ All eight boards are busy for the whole run; the last run gave
 `The capital of France is Paris.",\n    "The capital of France is Paris.` at
 22.6 s/step.
 
+## Tensor parallel (TP=8)
+
+Same eight boards, but every rank holds a slice of every layer instead of a
+different set of layers, so a decode step needs no pipelining and the whole
+model is resident (`dsv4_tpu/tp.py`):
+
+```bash
+cd /workspace/sglang/test/manual/tpu
+source tpu_env.sh
+torchrun --nproc_per_node 8 --nnodes 1 dsv4_tp8.py --prompt "The capital of France is" --max-new 16
+```
+
+Sharding plan: rank `r` owns 8 of the 64 query heads plus o-group `r` (the
+`o_a` row block and the `o_b` column block of that group), 32 of the 256
+routed experts (expert-parallel: routing is replicated, each rank keeps only
+its own assignments), and a row/column slice of the shared expert. The single
+KV head, compressors, indexer, router, HC mixers, norms and the embed/head
+matrices are replicated. Each sub-layer ends in one `all_reduce` of the two
+partial sums.
+
+| file | coverage | run |
+|---|---|---|
+| `unittest/dsv4_tp8_layer.py [idx]` | one real layer, sharded and all-reduced, against the unsharded CPU reference. Layer 2 (hash-MoE + CSA): cos 0.999910; layer 3 (top-k MoE + HCA): cos 0.997152 | `torchrun --nproc_per_node 8 ... unittest/dsv4_tp8_layer.py 2` |
+| `unittest/dsv4_tp8_layer_diag.py [idx]` | same layer split into attention / routed experts / shared expert / HC mix, with per-rank routed rms. `DSV4_DIAG_SKIP_CPU=1` skips the CPU reference | `... unittest/dsv4_tp8_layer_diag.py 2` |
+| `unittest/dsv4_tp8_smoke.py [idx]` | tiny random model (no checkpoint I/O, seconds): exercises pure sharding mechanics, never `load_layer` | `... unittest/dsv4_tp8_smoke.py` |
+| `unittest/dsv4_tp8_allreduce3.py` | SCCL `all_reduce(SUM)` over the widths the TP path sums, bf16 and fp32, with dtype-sized tolerances | `... unittest/dsv4_tp8_allreduce3.py` |
+
+Measured 2026-12-08: 43 layers on every board at ~55 s each (~31 min to build,
+against 15-18 min for a PP stage), then ~145 s per decode step -- slower per
+step than PP=8's 22.6 s, because PP already split the layers eight ways while
+TP runs all 43 on every board and adds two collectives with a full device sync
+each per layer (86 per step). The first tokens are identical to the PP golden
+output: `The capital of France is Paris.",`.
+
+Summing the partials in fp32 instead of bf16 was tried and does not help
+(layer 2: cos 0.999899 vs 0.999910), so the residual error is not in the
+collective accumulation.
+
+Two failure modes worth knowing, both of which look like "the collective is
+broken":
+
+- **A killed rank poisons the group.** Ranks that are SIGTERMed mid-run leave
+  the surviving processes reading `-inf`/NaN and per-rank-diverging values out
+  of later collectives. `import torch_tpu` and `device_count` still work, and
+  a fresh *single*-rank test still passes. Check `unittest/dsv4_board_ping.py`
+  before believing an `all_reduce` result; recovery is a hardware reset, which
+  only the operator can do.
+- **A silent zero is a loading bug, not a math bug.** `tp.load_layer` writes
+  into the full-size tensors and `tp.shard_layer` narrows them afterwards, so
+  a slice must be written at the *global* offset (`q_b` rows `r*8*hd`, expert
+  `e` at row `e`, shared rows `r*256`, ...). Writing the expert block at local
+  rows `0..31` on every rank left ranks 1-7 with uninitialized rows: routing
+  still matched, the kernels still ran, and the `all_reduce` still summed
+  correctly, so the only symptom was a layer at cos 0.89. Set
+  `DSV4_TP_EXP_DEBUG=1` to print each rank's base/row count and the max
+  absolute value of its first expert weight.
+
 ## Layer-level comparison (real checkpoint weights)
 
 These load one layer out of the FP8 checkpoint (`dsv4_tpu/checkpoint.py`),
