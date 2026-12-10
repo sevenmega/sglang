@@ -18,7 +18,6 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pybase64
-import soundfile as sf
 from fastapi import WebSocket, WebSocketDisconnect
 from openai.types.realtime import (
     ConversationItemCreatedEvent,
@@ -100,6 +99,8 @@ def _resample_to_target_rate(pcm: bytes, src_rate: int, target_rate: int) -> byt
 
 
 def _pcm_to_wav(pcm: bytes, sample_rate: int) -> bytes:
+    import soundfile as sf
+
     samples = np.frombuffer(pcm, dtype=np.int16)
     buf = io.BytesIO()
     sf.write(buf, samples, sample_rate, format="WAV")

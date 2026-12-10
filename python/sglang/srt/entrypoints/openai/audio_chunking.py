@@ -21,7 +21,6 @@ import math
 from typing import List, Tuple
 
 import numpy as np
-import soundfile as sf
 
 from sglang.srt.multimodal.media_io import load_audio
 
@@ -93,6 +92,10 @@ def split_audio_energy_aware(
         split_point = find_split_point(audio, search_start, search_end)
         raw_chunks.append(audio[i:split_point])
         i = split_point
+
+    # Imported here so `http_server` stays importable where the optional audio
+    # dependency is absent (`pyproject.toml` does not declare soundfile).
+    import soundfile as sf
 
     chunks: List[bytes] = []
     for chunk in raw_chunks:

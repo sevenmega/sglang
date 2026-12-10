@@ -34,6 +34,23 @@ from sglang.srt.platforms.interface import SRTPlatform
 logger = logging.getLogger(__name__)
 
 
+def _bound_device_id(fallback: int) -> int:
+    """Return the chip this process owns.
+
+    The engine hands each scheduler its own ``gpu_id`` (base + rank); the env
+    knob is only the single-process answer. In a TP scheduler ``init_backend``
+    runs after bootstrap has bound the chip and built SCCL on it, so
+    re-selecting from the env would silently move the process to chip 0.
+    """
+    from sglang.srt.runtime_context import get_device
+
+    try:
+        gpu_id = get_device().gpu_id
+    except ValueError:  # config not published yet (engine main process)
+        return fallback
+    return fallback if gpu_id is None else gpu_id
+
+
 def _import_torch_tpu() -> None:
     """Import torch_tpu, which registers the ``"tpu"`` device and ``torch.tpu``.
 
@@ -85,7 +102,6 @@ def _install_tpu_arange_shim() -> None:
 
 _blocking_copy_shim_installed = False
 
-
 def _install_tpu_blocking_copy_shim() -> None:
     """Force ``non_blocking=True`` host<->device copies to be synchronous.
 
@@ -117,6 +133,123 @@ def _install_tpu_blocking_copy_shim() -> None:
     torch.Tensor.to = _to
     torch.Tensor.copy_ = _copy_
     _blocking_copy_shim_installed = True
+
+
+_dynamo_disabled = False
+
+
+def _disable_torch_compile() -> None:
+    """Turn off ``torch.compile`` globally; this device has no inductor backend.
+
+    SGLang decorates several hot helpers (e.g. the vocab-parallel embedding
+    mask) with ``torch.compile(backend="inductor")``, and compilation fails
+    hard with ``KeyError: 'tpu'`` in ``get_device_op_overrides``. The eager
+    fallback is what the rest of this platform runs on anyway. Idempotent.
+    """
+    global _dynamo_disabled
+    if _dynamo_disabled:
+        return
+    torch._dynamo.config.disable = True
+    _dynamo_disabled = True
+
+
+_index_fill_shim_installed = False
+
+
+def _install_tpu_index_fill_shim() -> None:
+    """Route ``index_fill_`` through ``index_put_``; the device lacks the former.
+
+    ``aten::index_fill_.int_Scalar`` has no tpu kernel, while ``index_put_``
+    does, and SGLang's SWA KV allocator clears its full->SWA mapping through
+    ``index_fill_`` on every segment free. Only dim 0 (the flat mapping case)
+    is rewritten; any other dim keeps the original behaviour. Idempotent.
+    """
+    global _index_fill_shim_installed
+    if _index_fill_shim_installed:
+        return
+
+    _orig_index_fill_ = torch.Tensor.index_fill_
+
+    def _index_fill_(self, dim, index, value):
+        if self.device.type == "tpu" and dim in (0, -self.dim()):
+            fill = torch.full(
+                index.shape, value, dtype=self.dtype, device=self.device
+            )
+            return self.index_put_((index,), fill)
+        return _orig_index_fill_(self, dim, index, value)
+
+    torch.Tensor.index_fill_ = _index_fill_
+    _index_fill_shim_installed = True
+
+
+_dsv4_kv_index_patch_installed = False
+
+
+def _patch_dsv4_kv_indexing() -> None:
+    """Keep the DSV4 full->SWA mapping contiguous before the device sees it.
+
+    tpudnn's ``index_select`` hard-aborts ("Expected tpudnnIsTensorContiguous")
+    on a non-contiguous *source*, and the DeepSeek-V4 allocator's mapping is a
+    cat of sub-tensors that SGLang may hand over as a view. The mapping is
+    device-resident bookkeeping, so one contiguous copy at registration is
+    free compared with the per-token lookups it feeds. Idempotent.
+    """
+    global _dsv4_kv_index_patch_installed
+    if _dsv4_kv_index_patch_installed:
+        return
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    _orig_register = DeepSeekV4TokenToKVPool.register_mapping
+
+    def _register_mapping(self, mapping):
+        if not mapping.is_contiguous():
+            logger.info(
+                "DSV4 full->swa mapping not contiguous (%s, stride %s); copying",
+                tuple(mapping.shape),
+                mapping.stride(),
+            )
+            mapping = mapping.contiguous()
+        _orig_register(self, mapping)
+
+    DeepSeekV4TokenToKVPool.register_mapping = _register_mapping
+    _dsv4_kv_index_patch_installed = True
+
+
+_scc_group_shim_installed = False
+
+
+def _install_scc_group_shim() -> None:
+    """Back SGLang's device groups with the default SCCL communicator.
+
+    Only the group created by ``init_process_group`` has a usable SCCL comm on
+    this stack: a ``new_group`` over every rank hangs in ``all_reduce`` at 8
+    chips, and a one-rank group trips the runtime ("sccl_algo has not been
+    setted"). Each tpu device group is either the whole world -- identical to
+    the default group, so it is reused -- or a single rank, which goes to gloo
+    the way torch_tpu's own adapter routes singleton groups. Idempotent.
+    """
+    global _scc_group_shim_installed
+    if _scc_group_shim_installed:
+        return
+
+    import torch.distributed as dist
+
+    _orig_new_group = dist.new_group
+
+    def _new_group(ranks=None, backend=None, **kwargs):
+        if ranks is not None and backend in (None, "sccl", "SCCL"):
+            ranks = list(ranks)
+            if len(ranks) == 1:
+                # SCCL options belong to the device backend; gloo is created
+                # without them, as a plain CPU group.
+                kwargs.pop("pg_options", None)
+                return _orig_new_group(ranks=ranks, backend="gloo", **kwargs)
+            if sorted(ranks) == list(range(dist.get_world_size())):
+                return dist.group.WORLD
+        return _orig_new_group(ranks=ranks, backend=backend, **kwargs)
+
+    dist.new_group = _new_group
+    _scc_group_shim_installed = True
 
 
 class TpuDeviceMixin(DeviceMixin):
@@ -186,7 +319,8 @@ class TpuSRTPlatform(TpuDeviceMixin, SRTPlatform):
       backend (no SDPA, no bmm);
     - no CUDA graph / piecewise graph, no fp8;
     - standard paged MHA KV pool allocated on the ``"tpu"`` device;
-    - gloo for host-side collectives (single-device TP=1 is the default).
+    - SCCL for device collectives; every TP rank must have selected its own
+      chip (``gpu_id`` = ``base_gpu_id + tp_rank``) before the group is built.
     """
 
     def get_default_attention_backend(self) -> str:
@@ -289,16 +423,32 @@ class TpuSRTPlatform(TpuDeviceMixin, SRTPlatform):
         else:
             envs.SGLANG_TPU_DEVICE_ID.set(server_args.base_gpu_id)
 
+        # Must precede init_parallel_runtime: every device group SGLang builds
+        # has to be routed through the default SCCL communicator (see the shim).
+        _install_scc_group_shim()
+
+        # tpudnnSetupC2CTopology() (called once by SCCL rank 0) derives the chip
+        # map from LOCAL_WORLD_SIZE; with it unset the C2C topology covers no
+        # chips and the first all_reduce waits forever on every rank. torchrun
+        # exports it, a bare Engine launch does not, and the scheduler
+        # subprocesses inherit os.environ.
+        if server_args.tp_size > 1:
+            os.environ.setdefault("LOCAL_WORLD_SIZE", str(server_args.tp_size))
+
     def init_backend(self) -> None:
         """Import torch_tpu (registers ``torch.tpu``) and select the device."""
         _import_torch_tpu()
         _install_tpu_arange_shim()
         _install_tpu_blocking_copy_shim()
+        _install_tpu_index_fill_shim()
+        _disable_torch_compile()
+        _patch_dsv4_kv_indexing()
+        _install_scc_group_shim()
         # apply_server_args_defaults has already reconciled this with
         # base_gpu_id, so reading it here stays in lockstep with ModelRunner.
         from sglang.srt.environ import envs
 
-        device_id = envs.SGLANG_TPU_DEVICE_ID.get()
+        device_id = _bound_device_id(envs.SGLANG_TPU_DEVICE_ID.get())
         torch.get_device_module("tpu").set_device(device_id)
 
         # Optional op-level trace (SGLANG_DEBUG_TPU_TRACE=1): log every aten op

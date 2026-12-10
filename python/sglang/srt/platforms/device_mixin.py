@@ -93,7 +93,9 @@ _DEVICE_TO_DISTRIBUTED_BACKEND: dict[str, str] = {
     "npu": "hccl" if not envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.get() > 0 else "zbal",
     "musa": "mccl",
     "mlu": "cncl",
-    "tpu": "gloo",
+    # torch_tpu's multi-rank collective library; each rank must also have
+    # selected its own chip with torch.tpu.set_device before init.
+    "tpu": "sccl",
 }
 
 

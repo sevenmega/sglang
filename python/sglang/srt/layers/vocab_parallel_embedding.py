@@ -37,7 +37,13 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import cpu_has_amx_support, get_compiler_backend, is_cpu, is_npu
+from sglang.srt.utils import (
+    cpu_has_amx_support,
+    get_compiler_backend,
+    is_cpu,
+    is_npu,
+    is_tpu,
+)
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
 DEFAULT_VOCAB_PADDING_SIZE = 64
@@ -45,6 +51,7 @@ DEFAULT_VOCAB_PADDING_SIZE = 64
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_is_tpu = is_tpu()
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +137,7 @@ class VocabParallelEmbeddingShardIndices:
         assert self.num_added_elements <= self.num_added_elements_padded
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
+@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu or _is_tpu)
 def get_masked_input_and_mask(
     input_: torch.Tensor,
     org_vocab_start_index: int,
@@ -150,10 +157,18 @@ def get_masked_input_and_mask(
         - (org_vocab_end_index - org_vocab_start_index)
         - num_org_vocab_padding
     )
+    vocab_mask = org_vocab_mask | added_vocab_mask
+    if _is_tpu:
+        # Multiplication by a bool mask returns garbage on this device
+        # (int*[True,False] yields unrelated values), so select instead.
+        zero = torch.zeros_like(input_)
+        valid_offset = torch.where(
+            org_vocab_mask, torch.full_like(input_, org_vocab_start_index), zero
+        ) + torch.where(added_vocab_mask, torch.full_like(input_, added_offset), zero)
+        return torch.where(vocab_mask, input_ - valid_offset, zero), ~vocab_mask
     valid_offset = (org_vocab_start_index * org_vocab_mask) + (
         added_offset * added_vocab_mask
     )
-    vocab_mask = org_vocab_mask | added_vocab_mask
     input_ = vocab_mask * (input_ - valid_offset)
     return input_, ~vocab_mask
 

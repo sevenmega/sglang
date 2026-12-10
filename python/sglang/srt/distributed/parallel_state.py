@@ -105,6 +105,13 @@ _FUSED_AR_RMS_1STAGE_MAX_READ_BYTES = 8 * 128 * 1024
 
 
 def get_torch_distributed_pg_options(group_name=None):
+    if platforms.current_platform.is_tpu():
+        # ProcessGroupSCCL's creator rejects a None options argument, so every
+        # group (including the per-role device groups built here) needs one.
+        import torch_tpu
+
+        return torch_tpu.ProcessGroupSCCLOptions()
+
     if not _is_npu:
         return None
 
@@ -734,6 +741,14 @@ class GroupCoordinator:
                 torch.ops.sgl_kernel.shm_allreduce(input_, REDUCE_OP_SUM)
             else:
                 torch.distributed.all_reduce(input_, group=self.device_group)
+            return input_
+
+        if platforms.current_platform.is_tpu():
+            # No CUDA-style custom op exists for this device; SCCL is the only
+            # collective available and takes the plain c10d entry point. Its
+            # Work::wait() is a no-op, so ordering against later host reads
+            # comes from the stream, not from this call returning.
+            torch.distributed.all_reduce(input_, group=self.device_group)
             return input_
 
         if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
@@ -1402,6 +1417,12 @@ class GroupCoordinator:
     def all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
         if _is_cpu:
             self._all_gather_into_tensor(output, input)
+        elif platforms.current_platform.is_tpu():
+            # The custom split op is CUDA-only; SCCL handles the plain entry
+            # point and this device never runs torch.compile anyway.
+            torch.distributed.all_gather_into_tensor(
+                output, input, group=self.device_group
+            )
         else:
             # NPU, XPU, and CUDA all go through reg_all_gather_into_tensor (custom_op)
             # to stay opaque to Dynamo. Calling torch.distributed.all_gather_into_tensor

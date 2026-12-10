@@ -143,6 +143,15 @@ def init_parallel_runtime(
             get_parallel().tp_rank,
         )
         raise
+    if current_platform.is_tpu():
+        # SCCL pairs each rank's collectives with the chip selected here, so a
+        # mismatch is silent wrong-answer territory, not a crash.
+        logger.info(
+            "TPU device bound: gpu_id=%s current=%s tp_rank=%s",
+            get_device().gpu_id,
+            torch.get_device_module(device).current_device(),
+            get_parallel().tp_rank,
+        )
     if current_platform.is_rocm() and is_gfx95_supported():
         from sglang.srt.distributed.bootstrap_rocm import reserve_runtime_memory
 

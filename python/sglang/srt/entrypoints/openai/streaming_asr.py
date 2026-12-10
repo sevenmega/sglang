@@ -5,7 +5,6 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-import soundfile as sf
 from fastapi import Request
 
 from sglang.srt.entrypoints.openai.transcription_adapters.base import (
@@ -101,6 +100,8 @@ def split_audio_chunks(audio_data: bytes, chunk_size_sec: float) -> List[bytes]:
         raise ValueError("audio_data is empty")
     if chunk_size_sec <= 0:
         raise ValueError(f"chunk_size_sec must be positive, got {chunk_size_sec}")
+    import soundfile as sf
+
     audio_file = io.BytesIO(audio_data)
     try:
         data, sample_rate = sf.read(audio_file, dtype="float32")
