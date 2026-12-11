@@ -33,6 +33,49 @@ All eight boards are busy for the whole run; the last run gave
 `The capital of France is Paris.",\n    "The capital of France is Paris.` at
 22.6 s/step.
 
+## Tensor parallel through SGLang (Qwen3-0.6B, TP=2)
+
+The engine's TP path (`sgl.Engine(tp_size=2)` and `sglang.launch_server --tp 2`)
+now runs on the boards: each scheduler rank binds to `base_gpu_id + tp_rank`
+and the ranks join one SCCL process group.
+
+```bash
+cd /workspace/sglang/test/manual/tpu
+source tpu_env.sh
+USE_PPL=0 python tpu_tp.py --tp-size 2          # in-process Engine
+USE_PPL=0 python -m sglang.launch_server --model-path /data/models/Qwen3-0.6B \
+    --tp 2 --port 30001 --mem-fraction-static 0.6 --max-running-requests 1
+```
+
+`The capital of France is` -> ` Paris. The capital` at TP=2, identical to TP=1.
+Decode step 385 ms (TP=2) vs 424 ms (TP=1) for batch 1 on this small model.
+
+What had to change (all in `python/sglang/srt/`):
+
+- `platforms/device_mixin.py`, `distributed/parallel_state.py`: the device
+  backend is `sccl`, and every `new_group` needs a
+  `torch_tpu.ProcessGroupSCCLOptions()` (the creator rejects `None`).
+- `distributed/parallel_state.py`: `GroupCoordinator.all_reduce` /
+  `all_gather_into_tensor` fall back to the plain c10d entry points; the
+  custom `sglang::inplace_all_reduce` / `reg_all_gather_into_tensor` ops are
+  CUDA-only.
+- `platforms/tpu.py`: `torch._dynamo.config.disable = True` in `init_backend`
+  (inductor has no `tpu` backend, and a compile attempt aborts the scheduler).
+- `layers/vocab_parallel_embedding.py`: `get_masked_input_and_mask` must not
+  multiply by a bool mask. On this device `int * [True, False]` returns
+  unrelated values while the comparisons themselves are correct, so the
+  out-of-shard ids are zeroed with `torch.where` instead
+  (`unittest/tpu_embed_mask.py` is the standalone check).
+- `entrypoints/openai/{audio_chunking,streaming_asr}.py`,
+  `openai/realtime/session.py`: `soundfile` is imported lazily; it is not a
+  declared dependency, and the server entrypoint failed to import without it.
+
+Collective behaviour was checked separately with
+`unittest/tpu_sccl_group.py` (subgroup `all_reduce` over 20 fresh inputs and
+`all_gather_into_tensor`, both exact). SCCL's `Work::wait()` is a no-op, but
+stream ordering was enough here: adding `torch.tpu.synchronize()` after every
+collective changed neither the tokens nor the step time.
+
 ## Tensor parallel (TP=8)
 
 Same eight boards, but every rank holds a slice of every layer instead of a

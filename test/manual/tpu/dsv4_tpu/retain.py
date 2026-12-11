@@ -9,6 +9,12 @@ Python can tell which producer is still in flight, so the robust fix is to not
 free anything for the length of a step: every op output is registered with
 `Guard` and the list is drained only at `flush()`, which waits for the device
 first.
+
+Flush often, not once per step. On the 43-layer DSV4 a decode step with no
+flush cost 13.5 s against 2.7 s when draining every layer; the per-layer wall
+time ramped 79 ms -> 677 ms down the stack, i.e. the allocator's cost grows
+with the live set. The window only has to cover the ops still in flight, so a
+few layers is enough: `dsv4_sgl` drains every 4.
 """
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode

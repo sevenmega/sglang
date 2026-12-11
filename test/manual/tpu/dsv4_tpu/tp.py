@@ -191,7 +191,30 @@ def shard_layer(layer, cfg, rank, world):
     exp._tp_world = world
 
 
+_all_reduce = None
+
+
+def set_all_reduce(fn):
+    """Route the TP partial sums through the caller's device collective.
+
+    Under ``torchrun`` the default process group is SCCL, but SGLang builds its
+    world group on gloo and keeps a separate SCCL group for the TP ranks, so a
+    bare ``dist.all_reduce`` there would hand a device tensor to gloo and hang.
+    """
+    global _all_reduce
+    _all_reduce = fn
+
+
 def _sum_all_reduce(t):
+    # Callers use the return value as a tensor, and not every injected reduce
+    # returns one (plain ``dist.all_reduce`` returns None), so hand back ``t``.
+    if _all_reduce is not None:
+        _all_reduce(t)
+        return t
+    # A single-rank process group must not issue the collective: SCCL asserts
+    # ("sccl_algo has not been setted") when asked to reduce over one rank.
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return t
     # SCCL's Work::wait is a no-op in ProcessGroupSCCL, so the collective is
     # only ordered against the stream by these syncs, not by the call itself.
     # Summing in fp32 was measured on layer 2: cos 0.999899 vs 0.999910 for

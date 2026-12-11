@@ -260,12 +260,16 @@ def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_val
     q = hf.apply_rotary_pos_emb(q, cos_q, sin_q).transpose(1, 2)
 
     # Same in-flight-kernel hazard as `_experts_forward`: read the scores only
-    # after the device has produced them.
+    # after the device has produced them. A prompt shorter than `compress_rate`
+    # has no entries to score yet (a one-token /health probe does exactly that)
+    # and the [.., D, 0] matmul is SIGFPE on device, not an empty result.
+    compressed_len = compressed_kv.shape[1]
+    if compressed_len == 0:
+        return torch.zeros((batch, seq_len, 0), dtype=torch.long)
     index_scores_dev = self.scorer(q, compressed_kv, hidden_states)
     torch.tpu.synchronize()
     index_scores = index_scores_dev.float().cpu()
     pos_cpu = position_ids.detach().long().cpu()
-    compressed_len = compressed_kv.shape[1]
     top_k = min(self.index_topk, compressed_len)
     if compressed_len > 0:
         causal_threshold = (pos_cpu + 1) // self.compress_rate
@@ -330,9 +334,13 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
         compressed = cache_layer.update_compressor_states("compressor", compressed)
     compressed_kv = compressed.unsqueeze(1)
 
-    # The indexer returns its picks as a CPU int64 tensor.
-    top_k_indices = self.indexer(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
     compressed_len = compressed_kv.shape[2]
+    # The indexer must see every step: it owns separate compression buffers,
+    # and skipping a call leaves its windows out of phase with the
+    # compressor's. Its picks are unused when there is nothing to pick from.
+    top_k_indices = self.indexer(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
+    if compressed_len == 0:
+        return compressed_kv, None
     valid = top_k_indices >= 0
     safe_indices = torch.where(valid, top_k_indices, torch.full_like(top_k_indices, compressed_len))
     # `scatter_` is unimplemented on device; the bias is [B,1,S,T+1] and built on
