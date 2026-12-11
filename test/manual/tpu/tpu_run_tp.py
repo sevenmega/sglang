@@ -24,16 +24,33 @@ def main():
     ap.add_argument("--max-new-tokens", type=int, default=16)
     ap.add_argument("--tp-size", type=int, default=2)
     ap.add_argument("--device-id", type=int,
-                    default=int(os.environ.get("SGLANG_TPU_DEVICE_ID", "0")))
+                    default=int(os.environ.get(
+                        "LOCAL_RANK",
+                        os.environ.get("SGLANG_TPU_DEVICE_ID", "0"))))
+    # SGLang sizes its KV pool from this; the pool must fit beside the sharded
+    # weights (DSV4's checkpoint needs ~0.62 here).
+    ap.add_argument("--mem-fraction-static", type=float, default=0.6)
+    ap.add_argument("--overlap", action="store_true",
+                    help="keep the overlap scheduler (default: disabled for TPU)")
     args = ap.parse_args()
+
+    if args.tp_size > 1:
+        # tpudnnSetupC2CTopology() reads the rank table from LOCAL_WORLD_SIZE,
+        # which the spawned schedulers inherit from us. torchrun sets it; a
+        # bare sgl.Engine launch does not, and the C2C topology then has no
+        # chip map, so the first collective hangs on every rank.
+        os.environ.setdefault("LOCAL_WORLD_SIZE", str(args.tp_size))
 
     engine = sgl.Engine(
         model_path=args.model_path,
         tp_size=args.tp_size,
-        mem_fraction_static=0.6,
+        mem_fraction_static=args.mem_fraction_static,
         max_running_requests=1,
         context_length=2048,
         base_gpu_id=args.device_id,
+        # The overlap scheduler runs the forward on a second stream; torch_tpu
+        # has no event/stream interplay with SCCL, so keep it single-threaded.
+        disable_overlap_schedule=not args.overlap,
         log_level="info",
     )
     for trial in range(2):

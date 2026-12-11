@@ -17,6 +17,7 @@ from sglang.srt.layers.layer_boundary import (
     declare_ffn,
 )
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.stream import OwedOutput
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -535,8 +536,11 @@ class Qwen3Attention(nn.Module):
         """Conditions both fused prepares share: the layout they consume, nothing
         else -- bf16 activations, a plain self-attention layer with no sliding
         window, and a paged-cache slot per token."""
+        # An owed contribution is only materialized by the boundary prepare,
+        # which the fused paths skip; decline and let prepare resolve it.
         return (
-            hidden_states.dtype == torch.bfloat16
+            not isinstance(hidden_states, OwedOutput)
+            and hidden_states.dtype == torch.bfloat16
             and not self.attn.is_cross_attention
             and self.attn.sliding_window_size < 0
             and forward_batch.out_cache_loc is not None
@@ -1037,6 +1041,7 @@ class Qwen3DecoderLayer(nn.Module):
         """
         return (
             self._tpu_fused_mlp_ln is not None
+            and not isinstance(hidden_states, OwedOutput)
             and hidden_states.dtype == torch.bfloat16
             and get_exec().deterministic.rl_on_policy_target is None
         )
