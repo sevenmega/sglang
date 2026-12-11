@@ -42,6 +42,10 @@ def main():
                     help="comma-separated token ids for the tokenizer-free path")
     ap.add_argument("--overlap", action="store_true",
                     help="keep the overlap scheduler (default: disabled for TPU)")
+    ap.add_argument("--trials", type=int, default=2,
+                    help="repeat the same request; greedy ids must not change")
+    ap.add_argument("--logprob", action="store_true",
+                    help="also print the picked tokens' logprobs")
     args = ap.parse_args()
 
     if args.tp_size > 1:
@@ -73,7 +77,7 @@ def main():
         if args.input_ids:
             ids = [int(t) for t in args.input_ids.split(",")]
         request = {"input_ids": ids}
-    for trial in range(2):
+    for trial in range(args.trials):
         tic = time.perf_counter()
         out = engine.generate(
             **request,
@@ -81,11 +85,15 @@ def main():
                 "temperature": 0.0,
                 "max_new_tokens": args.max_new_tokens,
             },
+            return_logprob=args.logprob,
         )
         elapsed = time.perf_counter() - tic
         # With skip_tokenizer_init there is no decoded text to report.
         print(f"trial{trial} TEXT: {out.get('text')!r}", flush=True)
         print(f"trial{trial} IDS : {out.get('output_ids')}", flush=True)
+        if args.logprob:
+            lps = out["meta_info"]["output_token_logprobs"]
+            print(f"trial{trial} LPS : {[(round(t[0], 3), t[1]) for t in lps]}", flush=True)
         print(f"trial{trial} STEP: {elapsed / args.max_new_tokens * 1000:.1f} ms", flush=True)
     engine.shutdown()
     print("EXIT=0", flush=True)

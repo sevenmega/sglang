@@ -31,6 +31,9 @@ from transformers.models.deepseek_v4 import modeling_deepseek_v4 as hf
 BLOCK = checkpoint.BLOCK
 
 _DEBUG = os.environ.get("DSV4_TP_DEBUG") == "1"
+# Layer tag for readbacks outside a module that carries `layer_idx` (the MoE
+# block does not); the attention forward of the same layer sets it.
+_DBG_LAYER = 0
 # Separate switch: `_DEBUG` also enables the per-tensor readbacks in every
 # forward, which is far too slow to leave on across a whole layer.
 _EXP_DEBUG = os.environ.get("DSV4_TP_EXP_DEBUG") == "1"
@@ -42,7 +45,8 @@ def _dbg(name, t):
     torch.tpu.synchronize()
     h = t.detach().float().cpu()
     print(f"[tp dbg r{os.environ.get('RANK', '?')}] {name}: nan={int(torch.isnan(h).sum())} "
-          f"inf={int(torch.isinf(h).sum())} min={h.min():.3e} max={h.max():.3e}", flush=True)
+          f"inf={int(torch.isinf(h).sum())} min={h.min():.3e} max={h.max():.3e} "
+          f"sum={h.double().sum().item():.9e}", flush=True)
 
 
 def _rows(t, start, n):
@@ -235,17 +239,19 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     hd = self.head_dim
     cos, sin = position_embeddings[self.rope_layer_type]
 
+    global _DBG_LAYER
+    _DBG_LAYER = self.layer_idx
     q_residual = self.q_a_norm(self.q_a_proj(hidden_states))
-    _dbg("hs_in", hidden_states)
-    _dbg("q_residual", q_residual)
+    _dbg(f"L{self.layer_idx}.hs_in", hidden_states)
+    _dbg(f"L{self.layer_idx}.q_residual", q_residual)
     q = F.linear(q_residual, self.q_b_proj.weight).view(*input_shape, heads, hd).transpose(1, 2)
     q = self.q_b_norm(q)
     q = hf.apply_rotary_pos_emb(q, cos, sin)
 
     kv = self.kv_norm(self.kv_proj(hidden_states)).view(*input_shape, 1, hd).transpose(1, 2)
     kv = hf.apply_rotary_pos_emb(kv, cos, sin)
-    _dbg("q", q)
-    _dbg("kv", kv)
+    _dbg(f"L{self.layer_idx}.q", q)
+    _dbg(f"L{self.layer_idx}.kv", kv)
     if past_key_values is not None:
         kv = past_key_values.update(kv, kv, self.layer_idx)[0]
 
@@ -269,16 +275,16 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
         scaling=self.scaling, sliding_window=self.sliding_window, s_aux=self.sinks,
         **kwargs,
     )
-    _dbg("attn_out_raw", attn_output)
+    _dbg(f"L{self.layer_idx}.attn_out_raw", attn_output)
     attn_output = hf.apply_rotary_pos_emb(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)
 
     grouped = attn_output.reshape(-1, heads * hd)
     y = F.linear(grouped, self.o_a_proj.weight)
-    _dbg("o_a", y)
+    _dbg(f"L{self.layer_idx}.o_a", y)
     out = F.linear(y, self.o_b_proj.weight)
-    _dbg("o_b_partial", out)
+    _dbg(f"L{self.layer_idx}.o_b_partial", out)
     out = _sum_all_reduce(out)
-    _dbg("o_b_summed", out)
+    _dbg(f"L{self.layer_idx}.o_b_summed", out)
     return out.view(*input_shape, -1), None
 
 
@@ -334,11 +340,11 @@ def _moe_forward(self, hidden_states, input_ids=None):
     up = F.linear(flat, sh.up_proj.weight).clamp(min=-sh.limit, max=sh.limit)
     shared = F.linear(sh.act_fn(gate) * up, sh.down_proj.weight).view(batch, seq_len, hidden_dim)
 
-    _dbg("routed", routed)
-    _dbg("shared", shared)
+    _dbg(f"L{_DBG_LAYER}.routed", routed)
+    _dbg(f"L{_DBG_LAYER}.shared", shared)
     out = routed + shared
     out = _sum_all_reduce(out)
-    _dbg("moe_summed", out)
+    _dbg(f"L{_DBG_LAYER}.moe_summed", out)
     return out
 
 

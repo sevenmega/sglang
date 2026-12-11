@@ -358,12 +358,14 @@ class DeepseekV4ForCausalLM(nn.Module):
         _trace("pe done")
         mask_dev = patches._stage(mask, hs.device)
         timing = os.environ.get("DSV4_SGL_TIMING") == "1"
-        # Draining the retain guard every few layers is worth 5x on a decode
-        # step (13.5 s -> 2.7 s at TP=8). Without it every intermediate of the
+        # Draining the retain guard every layer is worth 5x on a decode step
+        # (13.5 s -> 2.7 s at TP=8). Without it every intermediate of the
         # whole 43-layer step stays allocated, and the allocator's cost grows
         # with the live set -- per-layer time ramped 79 ms -> 677 ms down the
-        # stack. `DSV4_SGL_FLUSH_LAYERS=0` restores the old behaviour.
-        flush_every = int(os.environ.get("DSV4_SGL_FLUSH_LAYERS", "4"))
+        # stack. Measured on serving, per-layer also beats every-4: 11.3 s vs
+        # 13.4 s single-request, 23.5 s vs 28.4 s two concurrent (4 tokens).
+        # `DSV4_SGL_FLUSH_LAYERS=0` restores the old behaviour.
+        flush_every = int(os.environ.get("DSV4_SGL_FLUSH_LAYERS", "1"))
         self._breakdown = {}
         layer_ms = []
         for i, layer in enumerate(self._layers):
