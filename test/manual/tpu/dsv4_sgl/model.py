@@ -156,6 +156,12 @@ class DeepseekV4ForCausalLM(nn.Module):
         super().__init__()
         self._tiny = os.environ.get("DSV4_SGL_TINY") == "1"
         self._tp_rank = get_parallel().tp_rank
+        if os.environ.get("DSV4_SGL_TRACE"):
+            import torch_tpu
+
+            print(f"[dsv4] pid={os.getpid()} tp_rank={self._tp_rank} "
+                  f"open_chip={torch_tpu.tpu.current_device()} target={self._device()}",
+                  flush=True)
         self._tp_world = get_parallel().tp_size
         if self._tiny:
             config = _tiny_config(self._tp_world)

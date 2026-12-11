@@ -462,6 +462,41 @@ def _batch_matmul(a, b):
     return out
 
 
+def _ppl_off():
+    """Context manager: run the enclosed op on the native kernels.
+
+    The PPL matmul picks its tiling at runtime and is not bitwise repeatable
+    for the small-M shapes the decode step uses (see
+    test/manual/tpu/determinism_probe.py), so greedy output depends on
+    allocator state; the native bf16 path is exact.
+    """
+    import contextlib
+
+    @contextlib.contextmanager
+    def cm():
+        old = os.environ.get("USE_PPL")
+        os.environ["USE_PPL"] = "0"
+        try:
+            yield
+        finally:
+            if old is None:
+                os.environ.pop("USE_PPL", None)
+            else:
+                os.environ["USE_PPL"] = old
+
+    return cm()
+
+
+def _fix_linear(original):
+    def linear(input, weight, bias=None):
+        if os.environ.get("DSV4_NATIVE_LINEAR", "1") != "0":
+            with _ppl_off():
+                return original(input, weight, bias)
+        return original(input, weight, bias)
+
+    return linear
+
+
 def _fix_matmul(original):
     def matmul(a, b, *args, **kwargs):
         if (
@@ -475,7 +510,11 @@ def _fix_matmul(original):
             if max(a.dim(), b.dim()) >= 3:
                 return _batch_matmul(a, b)
             if a.dtype == torch.float32 and b.dtype == torch.float32:
-                return _mm2d(a, b)
+                with _ppl_off():
+                    return _mm2d(a, b)
+            if a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16:
+                with _ppl_off():
+                    return original(a, b, *args, **kwargs)
         return original(a, b, *args, **kwargs)
 
     return matmul
@@ -490,6 +529,7 @@ def _fix_matmul_everywhere():
     torch.Tensor.__matmul__ = _fix_matmul(torch.Tensor.__matmul__)
     torch.bmm = _fix_matmul(torch.bmm)
     torch.mm = _fix_matmul(torch.mm)
+    F.linear = _fix_linear(F.linear)
     _MATMUL_FIXED = True
 
 

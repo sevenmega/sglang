@@ -44,7 +44,7 @@ def _dbg(name, t):
         return
     torch.tpu.synchronize()
     h = t.detach().float().cpu()
-    print(f"[tp dbg r{os.environ.get('RANK', '?')}] {name}: nan={int(torch.isnan(h).sum())} "
+    print(f"[tp dbg r{os.environ.get('RANK', '?')} p{os.getpid()}] {name}: nan={int(torch.isnan(h).sum())} "
           f"inf={int(torch.isinf(h).sum())} min={h.min():.3e} max={h.max():.3e} "
           f"sum={h.double().sum().item():.9e}", flush=True)
 
