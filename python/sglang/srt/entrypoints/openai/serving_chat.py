@@ -620,27 +620,39 @@ class OpenAIServingChat(OpenAIServingBase):
             self.chat_encoding_spec
         ):
             return None
-        return chat_encoding_adapters.build_chat_encoding_adapter(
-            chat_encoding_adapters.ChatEncodingAdapterContext(
-                chat_encoding_spec=self.chat_encoding_spec,
-                tokenizer=self.tokenizer_manager.tokenizer,
-                reasoning_parser=self.reasoning_parser,
-                tool_call_parser=self.tool_call_parser,
-                chat_hooks=chat_encoding_adapters.ChatOutputHooks(
-                    thinking_requested=self._thinking_requested,
-                    tool_call_parsing_active=self._tool_call_parsing_active,
-                    history_tool_calls_count=self._get_history_tool_calls_cnt,
-                    tool_call_id=self._process_tool_call_id,
-                    effective_tools=self._effective_tools,
-                    split_assistant_prefix=self._handle_last_assistant_message,
-                    append_assistant_prefix=self._append_assistant_prefix_to_prompt_ids,
-                ),
-                hf_config=self.tokenizer_manager.model_config.hf_config,
-                model_path=self.tokenizer_manager.model_path,
-                revision=get_model().revision,
-                default_chat_template_kwargs=get_serving().default_chat_template_kwargs,
+        try:
+            return chat_encoding_adapters.build_chat_encoding_adapter(
+                chat_encoding_adapters.ChatEncodingAdapterContext(
+                    chat_encoding_spec=self.chat_encoding_spec,
+                    tokenizer=self.tokenizer_manager.tokenizer,
+                    reasoning_parser=self.reasoning_parser,
+                    tool_call_parser=self.tool_call_parser,
+                    chat_hooks=chat_encoding_adapters.ChatOutputHooks(
+                        thinking_requested=self._thinking_requested,
+                        tool_call_parsing_active=self._tool_call_parsing_active,
+                        history_tool_calls_count=self._get_history_tool_calls_cnt,
+                        tool_call_id=self._process_tool_call_id,
+                        effective_tools=self._effective_tools,
+                        split_assistant_prefix=self._handle_last_assistant_message,
+                        append_assistant_prefix=self._append_assistant_prefix_to_prompt_ids,
+                    ),
+                    hf_config=self.tokenizer_manager.model_config.hf_config,
+                    model_path=self.tokenizer_manager.model_path,
+                    revision=get_model().revision,
+                    default_chat_template_kwargs=get_serving().default_chat_template_kwargs,
+                )
             )
-        )
+        except ImportError as exc:
+            # The native encoder is an optional dependency (``deepseek-recipe``).
+            # Its absence must not take down a server that only serves
+            # /generate, so defer the failure to the first chat request.
+            logger.warning(
+                "Chat encoder for %s is unavailable (%s); /generate is "
+                "unaffected, /v1/chat/completions will fail.",
+                self.chat_encoding_spec,
+                exc,
+            )
+            return None
 
     def _encoding_output(
         self,
