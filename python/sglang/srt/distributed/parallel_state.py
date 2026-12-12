@@ -275,6 +275,40 @@ def reg_all_to_all_single(
     group._all_to_all_single(output, input)
 
 
+# SG2260E's GDMA strided copy aborts above 65535 elements per row (firmware
+# GDMA_MAX_W), and it cannot split such a row when the element count has no
+# usable factorization. Stay well under the limit per chunk.
+_TPU_WIDE_COPY_CHUNK = 32768
+
+
+def _concat_last_dim_in_chunks(
+    gathered: torch.Tensor, input_size, world_size: int
+) -> torch.Tensor:
+    """Reassemble a rank-major all-gather along a wide last dim.
+
+    The generic path below moves the rank axis into the last dim, which copies
+    rows as wide as the shard -- on TPU that is one strided copy per row and
+    trips the firmware limit for a wide shard (e.g. a 151936 vocab split over
+    two ranks). Copying in column chunks keeps every row within it.
+    """
+    width = input_size[-1]
+    out = torch.empty(
+        input_size[:-1] + (world_size * width,),
+        dtype=gathered.dtype,
+        device=gathered.device,
+    )
+    gathered = gathered.reshape((world_size,) + input_size)
+    if gathered.numel() == 0:
+        return out
+    for rank in range(world_size):
+        for col in range(0, width, _TPU_WIDE_COPY_CHUNK):
+            n = min(_TPU_WIDE_COPY_CHUNK, width - col)
+            out[..., rank * width + col : rank * width + col + n].copy_(
+                gathered[rank][..., col : col + n]
+            )
+    return out
+
+
 class GroupCoordinator:
     """
     PyTorch ProcessGroup wrapper for a group of processes.
@@ -1491,6 +1525,12 @@ class GroupCoordinator:
 
         # Reshape
         output_tensor = output_tensor.reshape((world_size,) + input_size)
+        if (
+            dim == input_.dim() - 1
+            and input_size[-1] > _TPU_WIDE_COPY_CHUNK
+            and platforms.current_platform.is_tpu()
+        ):
+            return _concat_last_dim_in_chunks(output_tensor, input_size, world_size)
         output_tensor = output_tensor.movedim(0, dim)
         output_tensor = output_tensor.reshape(
             input_size[:dim] + (world_size * input_size[dim],) + input_size[dim + 1 :]
