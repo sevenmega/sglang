@@ -8,7 +8,11 @@ the checkpoint at world size 1, then compares
   * post / comb / the normed layer input, block level, and
   * the whole decoder layer's output, fused path vs the op-chain path.
 
-    USE_PPL=1 python3 unittest/dsv4_mhc_fused_ab.py
+    USE_PPL=1 DSV4_SGL_FUSED_MOE=0 python3 unittest/dsv4_mhc_fused_ab.py
+
+`DSV4_SGL_FUSED_MOE=0` matters here: this runs the single-device reference MoE
+block, which reads the bf16 expert tensors that the fused loader replaces with
+fp8 ones.
 """
 
 import os
@@ -71,7 +75,7 @@ def _block_check(layer, cfg, idx):
         torch.tpu.synchronize()
 
         os.environ["DSV4_SGL_FUSED_MHC"] = "1"
-        post, comb, fused = patches._mhc_pre_norm(hc, streams, norm)
+        post, comb, fused, q, s = patches._mhc_pre_norm(hc, streams, norm)
         torch.tpu.synchronize()
 
         worst = min(
@@ -79,6 +83,14 @@ def _block_check(layer, cfg, idx):
             _cmp(f"{hc_name}.post", post_ref, post),
             _cmp(f"{hc_name}.comb", comb_ref, comb),
             _cmp(f"{hc_name}.layer", layer_ref, fused),
+        )
+        # The MoE consumes this quantized copy instead of the bf16 layer, so it
+        # has to be the plain per-128-block activation quant of that tensor.
+        q_ref, s_ref = torch.ops.my_ops.fp8_quant(layer_ref, -1, 128, None, None)
+        worst = min(
+            worst,
+            _cmp(f"{hc_name}.layer_q", q_ref, q),
+            _cmp(f"{hc_name}.layer_s", s_ref, s),
         )
     return worst
 

@@ -89,6 +89,15 @@ def _rotary_forward(self, x, position_ids, layer_type=None):
     return cos, sin
 
 
+# Saved before `apply()` swaps the module attribute: the patched forward takes
+# the quantized-activation handoff that only the TP path consumes.
+hf_moe_forward = hf.DeepseekV4SparseMoeBlock.forward
+
+
+def _moe_forward(self, hidden_states, input_ids=None, x_q=None, x_s=None):
+    return hf_moe_forward(self, hidden_states, input_ids=input_ids)
+
+
 def _grouped_linear_forward(self, x):
     input_shape = x.shape[:-2]
     hidden_dim = x.shape[-1]
@@ -191,6 +200,8 @@ def _mhc_pre_norm(hc, streams, norm):
         post.reshape(*lead, hc_mult),
         comb.reshape(*lead, hc_mult, hc_mult),
         layer.reshape(*lead, hidden),
+        layer_q,
+        layer_s,
     )
 
 
@@ -216,7 +227,7 @@ def _decoder_forward(self, hidden_states, input_ids=None, **kwargs):
     if fused:
         post, comb, layer = _mhc_pre_norm(
             self.attn_hc, hidden_states, self.input_layernorm
-        )
+        )[:3]
     else:
         post, comb, collapsed = self.attn_hc(hidden_states)
         layer = self.input_layernorm(collapsed)
@@ -231,15 +242,18 @@ def _decoder_forward(self, hidden_states, input_ids=None, **kwargs):
     if SECT_ON:
         t0 = _mark("mix_attn", t0)
     if fused:
-        post, comb, layer = _mhc_pre_norm(
+        post, comb, layer, layer_q, layer_s = _mhc_pre_norm(
             self.ffn_hc, hidden_states, self.post_attention_layernorm
         )
     else:
         post, comb, collapsed = self.ffn_hc(hidden_states)
         layer = self.post_attention_layernorm(collapsed)
+        layer_q = layer_s = None
     if SECT_ON:
         t0 = _mark("hc_ffn", t0)
-    mlp_output = self.mlp(layer, input_ids=input_ids)
+    # The fused mHC block already emitted the normed input as fp8 plus its
+    # per-128-block scale, which is exactly what the w8a8 MoE consumes.
+    mlp_output = self.mlp(layer, input_ids=input_ids, x_q=layer_q, x_s=layer_s)
     if SECT_ON:
         t0 = _mark("mlp", t0)
     out = post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + _mix_streams(
@@ -811,6 +825,7 @@ def apply():
     hf.DeepseekV4GroupedLinear.forward = _grouped_linear_forward
     hf.DeepseekV4DecoderLayer.forward = _decoder_forward
     hf.DeepseekV4Experts.forward = _experts_forward
+    hf.DeepseekV4SparseMoeBlock.forward = _moe_forward
     hf.DeepseekV4HyperConnection.forward = _hc_forward
     hf.DeepseekV4HyperHead.forward = _hc_head_forward
     hf.DeepseekV4IndexerScorer.forward = _indexer_scorer_forward

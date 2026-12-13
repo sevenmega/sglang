@@ -38,6 +38,11 @@ _DBG_LAYER = 0
 # Separate switch: `_DEBUG` also enables the per-tensor readbacks in every
 # forward, which is far too slow to leave on across a whole layer.
 _EXP_DEBUG = os.environ.get("DSV4_TP_EXP_DEBUG") == "1"
+# Routed experts through `my_ops.fused_moe_w8a8_ep`: keeps the checkpoint's fp8
+# weights and block scales instead of dequantizing to bf16 for a per-expert
+# host-routed loop (9 ms/layer measured).
+_FUSED_MOE = os.environ.get("DSV4_SGL_FUSED_MOE", "1") == "1"
+QUANT_BLOCK = 128
 
 
 def _dbg(name, t):
@@ -155,6 +160,9 @@ def load_layer(ck, layer, idx, cfg, rank, world):
     n_all = exp.gate_up_proj.shape[0]
     per = n_all // world
     base = rank * per
+    if _FUSED_MOE:
+        _load_experts_fp8(ck, exp, base, per, f"{p}.ffn.experts")
+        return
     # Expert `e` belongs at row `e` of the full tensor; `shard_layer` is what
     # narrows it to this rank's rows afterwards.
     for local in range(per):
@@ -163,6 +171,54 @@ def load_layer(ck, layer, idx, cfg, rank, world):
         w3 = ck.weight(f"{p}.ffn.experts.{e}.w3.weight")
         exp.gate_up_proj.data[e] = torch.cat([w1, w3], dim=0)
         exp.down_proj.data[e] = ck.weight(f"{p}.ffn.experts.{e}.w2.weight")
+
+
+def _load_experts_fp8(ck, exp, base, per, key):
+    """This rank's experts, kept as fp8 weights plus block scales.
+
+    `fused_moe_w8a8_ep` wants `[E, K, N]` operands, the transpose of the
+    checkpoint's `[N, K]`, and its scale blocks transposed to match. The fp8
+    bytes move unchanged, so the device sees exactly what the checkpoint
+    stores. The bf16 copies are dropped here rather than at construction: the
+    two representations per layer would not fit (34 GB vs 69 GB per rank).
+    """
+    nh = exp.down_proj.shape[1]  # hidden (down_proj is [E, hidden, intermediate])
+    inter = exp.down_proj.shape[2]
+    nb = QUANT_BLOCK
+    dev_dtype = torch.float8_e4m3fn
+
+    def pair(name):
+        w = ck.raw(f"{key}.{name}.weight")
+        s = ck.raw(f"{key}.{name}.scale")
+        return w.T.contiguous().to(dev_dtype), s.T.contiguous().float()
+
+    for attr, shape in (
+        ("gate_w", (per, nh, inter)),
+        ("up_w", (per, nh, inter)),
+        ("down_w", (per, inter, nh)),
+    ):
+        exp.register_buffer(attr, torch.empty(shape, dtype=dev_dtype), persistent=False)
+    for attr, shape in (
+        ("gate_s", (per, nh // nb, inter // nb)),
+        ("up_s", (per, nh // nb, inter // nb)),
+        ("down_s", (per, inter // nb, nh // nb)),
+    ):
+        exp.register_buffer(attr, torch.empty(shape, dtype=torch.float32), persistent=False)
+
+    for local in range(per):
+        e = base + local
+        for name, w_attr, s_attr in (("w1", "gate_w", "gate_s"),
+                                     ("w3", "up_w", "up_s"),
+                                     ("w2", "down_w", "down_s")):
+            w, s = pair(f"{e}.{name}")
+            getattr(exp, w_attr)[local] = w
+            getattr(exp, s_attr)[local] = s
+    exp._fp8_ep = True
+    exp.register_buffer(
+        "expert_ids", torch.arange(base, base + per, dtype=torch.int32), persistent=False
+    )
+    exp.gate_up_proj.data = exp.gate_up_proj.data.new_empty(0)
+    exp.down_proj.data = exp.down_proj.data.new_empty(0)
 
 
 def shard_layer(layer, cfg, rank, world):
@@ -187,6 +243,13 @@ def shard_layer(layer, cfg, rank, world):
     sh.down_proj.weight.data = _cols(sh.down_proj.weight.data, rank * inter, inter).contiguous()
 
     exp = layer.mlp.experts
+    if getattr(exp, "_fp8_ep", False):
+        # Already narrowed to this rank's experts at load time, in the fp8
+        # layout the fused kernel reads.
+        exp._tp_base = rank * exp.gate_w.shape[0]
+        exp._tp_rank = rank
+        exp._tp_world = world
+        return
     n_all = exp.gate_up_proj.shape[0]
     per = n_all // world
     exp.gate_up_proj.data = exp.gate_up_proj.data[rank * per:(rank + 1) * per].contiguous()
@@ -355,8 +418,60 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     return out.view(*input_shape, -1), None
 
 
-def _experts_forward(self, hidden_states, top_k_index, top_k_weights):
-    """Expert-parallel: process only the experts this rank owns."""
+_MOE_BUFS = {}
+
+
+def _moe_bufs(batch, topk, n_local, device):
+    key = (batch, topk, n_local, str(device))
+    bufs = _MOE_BUFS.get(key)
+    if bufs is None:
+        bufs = (
+            torch.empty(n_local, batch, dtype=torch.int32, device=device),
+            torch.empty(topk, batch, dtype=torch.bfloat16, device=device),
+            torch.empty(n_local, batch, dtype=torch.int8, device=device),
+            torch.empty(n_local, batch, topk, dtype=torch.int8, device=device),
+        )
+        _MOE_BUFS[key] = bufs
+    return bufs
+
+
+def _experts_forward_fp8(self, hidden_states, top_k_index, top_k_weights,
+                         x_q=None, x_s=None):
+    """Routed experts in one launch, against this rank's fp8 weights.
+
+    `top_k_index`/`top_k_weights` are global ids and the router's weights (the
+    routed scale is already folded in), both computed from replicated tensors,
+    so every rank agrees on them without a collective. The kernel writes this
+    rank's partial; the caller sums the ranks.
+    """
+    flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+    dev = flat.device
+    if x_q is None:
+        x_q, x_s = torch.ops.my_ops.fp8_quant(flat, -1, QUANT_BLOCK, None, None)
+    idx = top_k_index.reshape(flat.shape[0], -1).to(torch.int32)
+    wts = top_k_weights.reshape(flat.shape[0], -1).to(torch.bfloat16)
+    n_local = self.gate_w.shape[0]
+    sel_mid, w_mid, gather, mask = _moe_bufs(flat.shape[0], idx.shape[1], n_local, dev)
+    out = torch.zeros(flat.shape[0], flat.shape[1], dtype=torch.bfloat16, device=dev)
+    torch.ops.my_ops.fused_moe_w8a8_ep(
+        out, x_q, x_s,
+        None, None,
+        self.gate_w, self.up_w, self.down_w,
+        self.gate_s, self.up_s, self.down_s,
+        idx, wts, self.expert_ids,
+        None, sel_mid, w_mid, gather, mask,
+        QUANT_BLOCK, n_local, idx.shape[1], True, 8, 4,
+        None, None, None, False, self.limit,
+    )
+    return out
+
+
+def _experts_forward(self, hidden_states, top_k_index, top_k_weights, x_q=None, x_s=None):
+    if getattr(self, "_fp8_ep", False):
+        return _experts_forward_fp8(self, hidden_states, top_k_index, top_k_weights,
+                                    x_q, x_s)
+    # Reference path: expert-parallel, but the routing table is read back to the
+    # host and the experts run one at a time.
     final = torch.zeros_like(hidden_states)
     dev = hidden_states.device
     base = self._tp_base
@@ -392,7 +507,7 @@ def _experts_forward(self, hidden_states, top_k_index, top_k_weights):
     return final
 
 
-def _moe_forward(self, hidden_states, input_ids=None):
+def _moe_forward(self, hidden_states, input_ids=None, x_q=None, x_s=None):
     """Routed (expert-parallel) + shared (column/row parallel), one sum."""
     batch, seq_len, hidden_dim = hidden_states.shape
     flat = hidden_states.view(-1, hidden_dim)
@@ -400,7 +515,9 @@ def _moe_forward(self, hidden_states, input_ids=None):
         _, weights, indices = self.gate(hidden_states, input_ids)
     else:
         _, weights, indices = self.gate(hidden_states)
-    routed = self.experts(flat, indices, weights).view(batch, seq_len, hidden_dim)
+    routed = self.experts(flat, indices, weights, x_q=x_q, x_s=x_s).view(
+        batch, seq_len, hidden_dim
+    )
 
     sh = self.shared_experts
     gate = F.linear(flat, sh.gate_proj.weight).clamp(max=sh.limit)
