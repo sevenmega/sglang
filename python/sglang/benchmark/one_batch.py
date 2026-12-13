@@ -84,7 +84,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler_components.dp_attn import prepare_mlp_sync_batch_raw
-from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, EvictResult
 from sglang.srt.model_executor.cuda_graph_config import (
     CudaGraphConfig,
     Phase,
@@ -486,8 +486,16 @@ class TreeCacheNamespace(SimpleNamespace):
     def evict(self, params: EvictParams):
         pass
 
+    def evict_for_alloc(self, demand):
+        # Hybrid-SWA allocators route their shortfall check here; this cache
+        # holds no entries, so there is nothing to reclaim.
+        return EvictResult()
+
     def maybe_hand_to_session(self, req):
         pass
+
+    def available_and_evictable_str(self) -> str:
+        return "no prefix cache (one_batch)"
 
 
 @torch.no_grad

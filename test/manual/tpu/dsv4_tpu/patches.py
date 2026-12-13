@@ -353,6 +353,54 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     return compressed_kv, block_bias[..., :compressed_len]
 
 
+def _hca_compressor_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx):
+    # Copy of the reference; only the block bias differs, and only because the
+    # reference builds it on device from a host-side `position_ids` threshold.
+    batch, seq_len, _ = hidden_states.shape
+    cache_layer = past_key_values.layers[layer_idx] if past_key_values is not None else None
+    kv = self.kv_proj(hidden_states)
+    gate = self.gate_proj(hidden_states)
+
+    if cache_layer is None:
+        usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
+        chunk_kv, chunk_gate, first_window_position = kv[:, :usable], gate[:, :usable], 0
+    else:
+        chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
+            "compressor", kv, gate
+        )
+
+    if chunk_kv.shape[1] > 0:
+        n_windows = chunk_kv.shape[1] // self.compress_rate
+        chunk_kv = chunk_kv.view(batch, n_windows, self.compress_rate, -1)
+        chunk_gate = chunk_gate.view(batch, n_windows, self.compress_rate, -1) + self.position_bias
+        compressed = self.kv_norm(
+            (chunk_kv * chunk_gate.softmax(dim=2, dtype=torch.float32).to(chunk_kv.dtype)).sum(dim=2)
+        )
+        positions = torch.arange(n_windows, device=compressed.device)
+        positions = (positions * self.compress_rate + first_window_position)
+        positions = positions.unsqueeze(0).expand(batch, -1)
+        cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
+        compressed = hf.apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+    else:
+        compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
+
+    if cache_layer is not None:
+        compressed = cache_layer.update_compressor_states("compressor", compressed)
+    compressed_kv = compressed.unsqueeze(1)
+
+    compressed_len = compressed_kv.shape[2]
+    if seq_len == 1 or compressed_len == 0:
+        return compressed_kv, None
+
+    # A query may see entry `w` only when `t > w * compress_rate`, decided from
+    # the host-side position ids; the [B,1,S,T] bias is then moved over.
+    threshold = (position_ids.detach().long().cpu() + 1) // self.compress_rate
+    future = torch.arange(compressed_len) >= threshold.unsqueeze(-1)
+    host_bias = torch.zeros((batch, 1, seq_len, compressed_len), dtype=compressed_kv.dtype)
+    host_bias.masked_fill_(future.unsqueeze(1), float("-inf"))
+    return compressed_kv, _stage(host_bias, compressed_kv.device)
+
+
 def _sqrt_softplus(x):
     # `aten::softplus` is unimplemented on device; same function, computed from
     # `exp`/`log1p`, in the stable log1p(exp(-|x|)) form.
@@ -605,6 +653,7 @@ def apply():
     hf.DeepseekV4HyperHead.forward = _hc_head_forward
     hf.DeepseekV4IndexerScorer.forward = _indexer_scorer_forward
     hf.DeepseekV4CSACompressor.forward = _csa_compressor_forward
+    hf.DeepseekV4HCACompressor.forward = _hca_compressor_forward
     hf.DeepseekV4Indexer.forward = _indexer_forward
     hf.DeepseekV4TopKRouter.forward = _router_forward
     hf.DeepseekV4HashRouter.forward = _router_forward

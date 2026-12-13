@@ -302,6 +302,11 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     dequantizes wo_a to bf16 at load."""
     if not (_FP8_WO_A_GEMM and isinstance(quant_config, Fp8Config)):
         return False
+    # Both absorb kernels need a CUDA/HIP GEMM backend, and the checkpoint stores
+    # wo_a in bf16 with a separate scale, so any other device dequantizes it at
+    # load -- enabling this would fail the loader's dtype check.
+    if not (_is_cuda or _is_hip):
+        return False
     block = quant_config.weight_block_size
     return block == [128, 128] or (
         block == [32, 32] and _is_hip and _hip.wo_a_fp8_block32_enabled()
@@ -5446,7 +5451,9 @@ class DeepseekV4ForCausalLM(
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        # The prewarm compiles CUDA/HIP kernels and sizes its buckets from the
+        # SM count, so only those platforms have anything to compile.
+        if not (_is_cuda or _is_hip) or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
             return
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),

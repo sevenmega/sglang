@@ -259,15 +259,31 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
         compressed_kv, block_bias = self.compressor(
             hidden_states, q_residual, position_ids, past_key_values, self.layer_idx
         )
-        kv = torch.cat([kv, compressed_kv], dim=2)
     else:
-        block_bias = None
+        compressed_kv, block_bias = None, None
 
-    if isinstance(attention_mask, torch.Tensor) and kv.shape[2] > attention_mask.shape[-1]:
-        if block_bias is not None:
-            attention_mask = torch.cat([attention_mask, block_bias.to(attention_mask.dtype)], dim=-1)
-        else:
-            attention_mask = F.pad(attention_mask, (0, kv.shape[2] - attention_mask.shape[-1]), value=0.0)
+    if isinstance(attention_mask, torch.Tensor):
+        # The sliding-window cache returns only its trailing keys, so whenever
+        # the window is full the keys are a suffix of the mask's span.
+        if kv.shape[2] < attention_mask.shape[-1]:
+            attention_mask = attention_mask[..., -kv.shape[2] :]
+        if compressed_kv is not None:
+            kv = torch.cat([kv, compressed_kv], dim=2)
+            if kv.shape[2] > attention_mask.shape[-1]:
+                if block_bias is not None:
+                    attention_mask = torch.cat(
+                        [attention_mask, block_bias.to(attention_mask.dtype)], dim=-1
+                    )
+                else:
+                    attention_mask = F.pad(
+                        attention_mask,
+                        (0, kv.shape[2] - attention_mask.shape[-1]),
+                        value=0.0,
+                    )
+        elif kv.shape[2] > attention_mask.shape[-1]:
+            attention_mask = F.pad(
+                attention_mask, (0, kv.shape[2] - attention_mask.shape[-1]), value=0.0
+            )
 
     attn_output, _ = hf.eager_attention_forward(
         self, q, kv, kv, attention_mask,
