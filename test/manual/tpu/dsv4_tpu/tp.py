@@ -232,6 +232,27 @@ def _sum_all_reduce(t):
     return t
 
 
+def _mqa_attention(module, q, kv, mask):
+    """`hf.eager_attention_forward` without the per-head repeat of the KV head.
+
+    V4 shares one KV head across all query heads, so both products broadcast
+    and the reference's `repeat_kv` only costs a copy. Here it also costs a
+    10x: `patches._batch_matmul` reduces an all-singleton key batch to a single
+    2-D mm, while a broadcast key batch becomes one mm per head. Same math,
+    same order of reductions; dropout is dropped because it is always p=0.
+    """
+    q_dtype = q.dtype
+    # Contiguous so the batched-mm patch can reshape the key without a copy.
+    scores = torch.matmul(q, kv.transpose(2, 3).contiguous()) * module.scaling
+    if mask is not None:
+        scores = scores + mask
+    sinks = module.sinks.reshape(1, -1, 1, 1).expand(q.shape[0], -1, q.shape[-2], -1)
+    scores = torch.cat([scores, sinks.to(scores.dtype)], dim=-1)
+    scores = scores - scores.max(dim=-1, keepdim=True).values
+    probs = torch.softmax(scores, dim=-1, dtype=scores.dtype)[..., :-1]
+    return torch.matmul(probs.to(q_dtype), kv)
+
+
 def _attention_forward(self, hidden_states, position_embeddings, position_ids,
                        attention_mask, past_key_values=None, **kwargs):
     """Reference attention with query heads / o-group / o_b column sharded."""
@@ -250,16 +271,24 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     _dbg(f"L{self.layer_idx}.q_residual", q_residual)
     q = F.linear(q_residual, self.q_b_proj.weight).view(*input_shape, heads, hd).transpose(1, 2)
     q = self.q_b_norm(q)
+    if patches.SECT_ON:
+        t0 = patches._mark("a.qb", t0)
     q = hf.apply_rotary_pos_emb(q, cos, sin)
+    if patches.SECT_ON:
+        t0 = patches._mark("a.qrot", t0)
 
     kv = self.kv_norm(self.kv_proj(hidden_states)).view(*input_shape, 1, hd).transpose(1, 2)
+    if patches.SECT_ON:
+        t0 = patches._mark("a.kvproj", t0)
     kv = hf.apply_rotary_pos_emb(kv, cos, sin)
+    if patches.SECT_ON:
+        t0 = patches._mark("a.kvrot", t0)
     _dbg(f"L{self.layer_idx}.q", q)
     _dbg(f"L{self.layer_idx}.kv", kv)
     if past_key_values is not None:
         kv = past_key_values.update(kv, kv, self.layer_idx)[0]
     if patches.SECT_ON:
-        t0 = patches._mark("a.kv", t0)
+        t0 = patches._mark("a.cache", t0)
 
     if self.compressor is not None:
         compressed_kv, block_bias = self.compressor(
@@ -295,18 +324,24 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
 
     if patches.SECT_ON:
         t0 = patches._mark("a.mask", t0)
-    attn_output, _ = hf.eager_attention_forward(
-        self, q, kv, kv, attention_mask,
-        dropout=0.0 if not self.training else self.attention_dropout,
-        scaling=self.scaling, sliding_window=self.sliding_window, s_aux=self.sinks,
-        **kwargs,
-    )
+    if os.environ.get("DSV4_SGL_MQA_ATTN", "1") != "0":
+        attn_output = _mqa_attention(self, q, kv, attention_mask)
+    else:
+        attn_output, _ = hf.eager_attention_forward(
+            self, q, kv, kv, attention_mask,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling, sliding_window=self.sliding_window, s_aux=self.sinks,
+            **kwargs,
+        )
+        attn_output = attn_output.transpose(1, 2)
+    if patches.SECT_ON:
+        t0 = patches._mark("a.eager", t0)
     _dbg(f"L{self.layer_idx}.attn_out_raw", attn_output)
-    attn_output = hf.apply_rotary_pos_emb(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)
+    attn_output = hf.apply_rotary_pos_emb(attn_output, cos, -sin)
 
     if patches.SECT_ON:
-        t0 = patches._mark("a.attn", t0)
-    grouped = attn_output.reshape(-1, heads * hd)
+        t0 = patches._mark("a.irot", t0)
+    grouped = attn_output.transpose(1, 2).reshape(-1, heads * hd)
     y = F.linear(grouped, self.o_a_proj.weight)
     _dbg(f"L{self.layer_idx}.o_a", y)
     out = F.linear(y, self.o_b_proj.weight)

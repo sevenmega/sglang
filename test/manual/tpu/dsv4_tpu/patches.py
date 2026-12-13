@@ -321,16 +321,24 @@ def _indexer_scorer_forward(self, q, compressed_kv, hidden_states):
     return (scores * weights.unsqueeze(-1)).sum(dim=2)
 
 
-def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx):
+def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx,
+                     select=True):
     # Reference forward with the score-masking / top-k tail evaluated on the host.
     # On device `torch.where(mask, full_like(x, -1), x)` returns -8388608 for the
     # sentinel and occasionally drops valid picks, and `topk` over masked scores
     # disagrees with CPU. The tensors are [B, S, T] with T <= seq/4, so this is
     # cheap. Returns a CPU int64 tensor of indices (-1 = invalid).
+    #
+    # `select=False` runs the compression half only: while `compressed_len` fits
+    # in `index_topk` the pick is every causally visible entry, so the caller can
+    # build that mask itself. The buffers must still be advanced (see below).
     batch, seq_len, _ = hidden_states.shape
     cache_layer = past_key_values.layers[layer_idx] if past_key_values is not None else None
+    t0 = time.perf_counter() if SECT_ON else 0.0
     kv = self.kv_proj(hidden_states)
     gate = self.gate_proj(hidden_states)
+    if SECT_ON:
+        t0 = _mark("i.proj", t0)
 
     if cache_layer is None:
         usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
@@ -339,6 +347,8 @@ def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_val
         chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
             "indexer", kv, gate
         )
+    if SECT_ON:
+        t0 = _mark("i.win", t0)
 
     if chunk_kv.shape[1] > 0:
         n_windows = chunk_kv.shape[1] // self.compress_rate
@@ -376,19 +386,25 @@ def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_val
         compressed if cache_layer is None else cache_layer.update_compressor_states("indexer", compressed)
     )
 
-    cos_q, sin_q = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
-    q = self.q_b_proj(q_residual).view(batch, seq_len, -1, self.head_dim).transpose(1, 2)
-    q = hf.apply_rotary_pos_emb(q, cos_q, sin_q).transpose(1, 2)
-
     # Same in-flight-kernel hazard as `_experts_forward`: read the scores only
     # after the device has produced them. A prompt shorter than `compress_rate`
     # has no entries to score yet (a one-token /health probe does exactly that)
     # and the [.., D, 0] matmul is SIGFPE on device, not an empty result.
     compressed_len = compressed_kv.shape[1]
-    if compressed_len == 0:
-        return torch.zeros((batch, seq_len, 0), dtype=torch.long)
+    if compressed_len == 0 or not select:
+        # Query projection, rotary and scorer only feed the selection.
+        return None
+    cos_q, sin_q = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
+    q = self.q_b_proj(q_residual).view(batch, seq_len, -1, self.head_dim).transpose(1, 2)
+    q = hf.apply_rotary_pos_emb(q, cos_q, sin_q).transpose(1, 2)
+    if SECT_ON:
+        t0 = _mark("i.qb", t0)
     index_scores_dev = self.scorer(q, compressed_kv, hidden_states)
+    if SECT_ON:
+        t0 = _mark("i.score", t0)
     torch.tpu.synchronize()
+    if SECT_ON:
+        t0 = _mark("i.sync", t0)
     index_scores = index_scores_dev.float().cpu()
     pos_cpu = position_ids.detach().long().cpu()
     top_k = min(self.index_topk, compressed_len)
@@ -399,6 +415,8 @@ def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_val
         index_scores = index_scores.masked_fill(future_mask, float("-inf"))
         top_k_indices = index_scores.topk(top_k, dim=-1).indices
         invalid = top_k_indices >= causal_threshold.unsqueeze(-1)
+        if SECT_ON:
+            t0 = _mark("i.host", t0)
         return torch.where(invalid, torch.full_like(top_k_indices, -1), top_k_indices).long()
     return index_scores.topk(top_k, dim=-1).indices.long()
 
@@ -408,8 +426,11 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     # `where` instead of `scatter_`, which the backend does not implement.
     batch, seq_len, _ = hidden_states.shape
     cache_layer = past_key_values.layers[layer_idx] if past_key_values is not None else None
+    t0 = time.perf_counter() if SECT_ON else 0.0
     kv = self.kv_proj(hidden_states)
     gate = self.gate_proj(hidden_states)
+    if SECT_ON:
+        t0 = _mark("c.proj", t0)
 
     if cache_layer is None:
         usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
@@ -418,6 +439,8 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
         chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
             "compressor", kv, gate
         )
+    if SECT_ON:
+        t0 = _mark("c.win", t0)
 
     if chunk_kv.shape[1] > 0:
         n_windows = chunk_kv.shape[1] // self.compress_rate
@@ -456,12 +479,30 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     compressed_kv = compressed.unsqueeze(1)
 
     compressed_len = compressed_kv.shape[2]
-    # The indexer must see every step: it owns separate compression buffers,
-    # and skipping a call leaves its windows out of phase with the
-    # compressor's. Its picks are unused when there is nothing to pick from.
-    top_k_indices = self.indexer(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
+    if SECT_ON:
+        t0 = _mark("c.win2", t0)
+    # `topk` over fewer entries than `index_topk` returns all of them, so the
+    # selection cannot drop a causally visible entry and the bias is just the
+    # causal mask over compressed entries (4 tokens each). The indexer still
+    # has to run its compression half: it owns separate buffers, and skipping a
+    # step leaves its windows out of phase with the compressor's.
+    select = compressed_len > self.indexer.index_topk
+    if os.environ.get("DSV4_SGL_INDEXER_FULL") == "1":
+        select = True
+    top_k_indices = self.indexer(hidden_states, q_residual, position_ids, past_key_values, layer_idx,
+                                 select=select)
+    if SECT_ON:
+        t0 = _mark("c.idx", t0)
     if compressed_len == 0:
         return compressed_kv, None
+    if not select:
+        threshold = (position_ids.detach().long().cpu() + 1) // self.compress_rate
+        future = torch.arange(compressed_len) >= threshold.unsqueeze(-1)
+        host_bias = torch.zeros(
+            (batch, 1, seq_len, compressed_len), dtype=compressed_kv.dtype
+        )
+        host_bias.masked_fill_(future.unsqueeze(1), float("-inf"))
+        return compressed_kv, _stage(host_bias, compressed_kv.device)
     valid = top_k_indices >= 0
     safe_indices = torch.where(valid, top_k_indices, torch.full_like(top_k_indices, compressed_len))
     # `scatter_` is unimplemented on device; the bias is [B,1,S,T+1] and built on
