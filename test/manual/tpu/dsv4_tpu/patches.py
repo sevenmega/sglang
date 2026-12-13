@@ -114,6 +114,86 @@ def _mix_streams(comb, hidden_states):
     return (ct * hidden_states.unsqueeze(-3)).sum(-2)
 
 
+# Buffers for `mhc_pre_with_norm`, keyed by (n, hidden): one set per shape the
+# model sees (n=1 for decode, n=tokens for prefill). The op writes every output
+# in place, so the caller must consume them before the next block runs - which
+# `_decoder_forward` does, one block per sublayer.
+_MHC_BUFS = {}
+_MHC_BLOCK = 128
+
+
+def _mhc_bufs(n, hidden, dev):
+    key = (n, hidden)
+    bufs = _MHC_BUFS.get(key)
+    if bufs is None:
+        bufs = (
+            torch.empty(n, 4, dtype=torch.float32, device=dev),
+            torch.empty(n, 4, 4, dtype=torch.float32, device=dev),
+            torch.empty(n, hidden, dtype=torch.bfloat16, device=dev),
+            torch.empty(n, hidden, dtype=torch.float8_e4m3fn, device=dev),
+            torch.empty(
+                n, (hidden + _MHC_BLOCK - 1) // _MHC_BLOCK, dtype=torch.float32,
+                device=dev,
+            ),
+        )
+        _MHC_BUFS[key] = bufs
+    return bufs
+
+
+def _mhc_pre_norm(hc, streams, norm):
+    """One hyper-connection block plus the sublayer's RMSNorm, in one kernel.
+
+    `mhc_pre_with_norm` reproduces the reference mix - norm, pre/post/comb,
+    softmax, sinkhorn, stream collapse - and folds the following weighted
+    RMSNorm into its output, so the caller hands the result straight to the
+    sublayer. The reference writes the same math as ~110 tiny ops, which cost
+    more than the rest of the layer put together.
+
+    Returns `(post, comb, layer)`, shaped like the reference's outputs.
+    """
+    hc_mult = hc.hc_mult
+    hidden = streams.shape[-1]
+    lead = streams.shape[:-2]
+    n = 1
+    for d in lead:
+        n *= d
+    # The kernel wants fn bf16 and the mix constants fp32, while `.to(bf16)`
+    # on the layer turned all three bf16. Convert once: they never change.
+    consts = getattr(hc, "_mhc_consts", None)
+    if consts is None:
+        consts = (
+            hc.fn.detach().to(torch.bfloat16).contiguous(),
+            hc.scale.detach().float().contiguous(),
+            hc.base.detach().float().contiguous(),
+        )
+        hc._mhc_consts = consts
+    fn, scale, base = consts
+    post, comb, layer, layer_q, layer_s = _mhc_bufs(n, hidden, streams.device)
+    torch.ops.my_ops.mhc_pre_with_norm(
+        post,
+        comb,
+        layer,
+        layer_q,
+        layer_s,
+        streams.reshape(n, hc_mult, hidden),
+        fn,
+        scale,
+        base,
+        norm.weight.detach(),
+        hc.input_norm.eps,
+        hc.hc_eps,
+        2.0,
+        norm.variance_epsilon,
+        hc.hc_sinkhorn_iters,
+        _MHC_BLOCK,
+    )
+    return (
+        post.reshape(*lead, hc_mult),
+        comb.reshape(*lead, hc_mult, hc_mult),
+        layer.reshape(*lead, hidden),
+    )
+
+
 # Section attribution for a decode step (`DSV4_SGL_SECT=1`). Each mark drains
 # the stream, so the numbers are device time per section, not enqueue time.
 SECT = {}
@@ -131,11 +211,18 @@ def _decoder_forward(self, hidden_states, input_ids=None, **kwargs):
     # Identical to the reference except the H x H stream mix, which the reference
     # writes as a 4-D matmul with K = hc_mult (4) - a shape that aborts on device.
     dtype = hidden_states.dtype
+    fused = os.environ.get("DSV4_SGL_FUSED_MHC", "1") != "0"
     t0 = time.perf_counter() if SECT_ON else 0.0
-    post, comb, collapsed = self.attn_hc(hidden_states)
+    if fused:
+        post, comb, layer = _mhc_pre_norm(
+            self.attn_hc, hidden_states, self.input_layernorm
+        )
+    else:
+        post, comb, collapsed = self.attn_hc(hidden_states)
+        layer = self.input_layernorm(collapsed)
     if SECT_ON:
         t0 = _mark("hc_attn", t0)
-    attn_output, _ = self.self_attn(self.input_layernorm(collapsed), **kwargs)
+    attn_output, _ = self.self_attn(layer, **kwargs)
     if SECT_ON:
         t0 = _mark("attn", t0)
     hidden_states = post.to(dtype).unsqueeze(-1) * attn_output.unsqueeze(-2) + _mix_streams(
@@ -143,10 +230,16 @@ def _decoder_forward(self, hidden_states, input_ids=None, **kwargs):
     )
     if SECT_ON:
         t0 = _mark("mix_attn", t0)
-    post, comb, collapsed = self.ffn_hc(hidden_states)
+    if fused:
+        post, comb, layer = _mhc_pre_norm(
+            self.ffn_hc, hidden_states, self.post_attention_layernorm
+        )
+    else:
+        post, comb, collapsed = self.ffn_hc(hidden_states)
+        layer = self.post_attention_layernorm(collapsed)
     if SECT_ON:
         t0 = _mark("hc_ffn", t0)
-    mlp_output = self.mlp(self.post_attention_layernorm(collapsed), input_ids=input_ids)
+    mlp_output = self.mlp(layer, input_ids=input_ids)
     if SECT_ON:
         t0 = _mark("mlp", t0)
     out = post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + _mix_streams(
