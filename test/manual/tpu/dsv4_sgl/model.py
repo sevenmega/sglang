@@ -416,6 +416,16 @@ class DeepseekV4ForCausalLM(nn.Module):
                         ),
                         flush=True,
                     )
+                if patches.SECT:
+                    print(
+                        "  sections ms: "
+                        + " ".join(
+                            f"{k} {v * 1000:.0f}"
+                            for k, v in sorted(patches.SECT.items())
+                        ),
+                        flush=True,
+                    )
+                    patches.SECT.clear()
         return hs
 
 

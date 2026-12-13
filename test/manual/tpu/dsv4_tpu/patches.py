@@ -22,6 +22,7 @@ patterns that force a replacement, all measured on the board:
   assembly uses a preallocated buffer instead.
 """
 import os
+import time
 
 import torch
 import torch.nn.functional as F
@@ -113,20 +114,47 @@ def _mix_streams(comb, hidden_states):
     return (ct * hidden_states.unsqueeze(-3)).sum(-2)
 
 
+# Section attribution for a decode step (`DSV4_SGL_SECT=1`). Each mark drains
+# the stream, so the numbers are device time per section, not enqueue time.
+SECT = {}
+SECT_ON = os.environ.get("DSV4_SGL_SECT") == "1"
+
+
+def _mark(name, t0):
+    torch.tpu.synchronize()
+    t1 = time.perf_counter()
+    SECT[name] = SECT.get(name, 0.0) + t1 - t0
+    return t1
+
+
 def _decoder_forward(self, hidden_states, input_ids=None, **kwargs):
     # Identical to the reference except the H x H stream mix, which the reference
     # writes as a 4-D matmul with K = hc_mult (4) - a shape that aborts on device.
     dtype = hidden_states.dtype
+    t0 = time.perf_counter() if SECT_ON else 0.0
     post, comb, collapsed = self.attn_hc(hidden_states)
+    if SECT_ON:
+        t0 = _mark("hc_attn", t0)
     attn_output, _ = self.self_attn(self.input_layernorm(collapsed), **kwargs)
+    if SECT_ON:
+        t0 = _mark("attn", t0)
     hidden_states = post.to(dtype).unsqueeze(-1) * attn_output.unsqueeze(-2) + _mix_streams(
         comb, hidden_states
     )
+    if SECT_ON:
+        t0 = _mark("mix_attn", t0)
     post, comb, collapsed = self.ffn_hc(hidden_states)
+    if SECT_ON:
+        t0 = _mark("hc_ffn", t0)
     mlp_output = self.mlp(self.post_attention_layernorm(collapsed), input_ids=input_ids)
-    return post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + _mix_streams(
+    if SECT_ON:
+        t0 = _mark("mlp", t0)
+    out = post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + _mix_streams(
         comb, hidden_states
     )
+    if SECT_ON:
+        _mark("mix_mlp", t0)
+    return out
 
 
 def _experts_forward(self, hidden_states, top_k_index, top_k_weights):

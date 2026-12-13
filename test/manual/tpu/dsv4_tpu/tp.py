@@ -20,6 +20,7 @@ matmul, router, HC, compressor, indexer -- everything replicated), then
 across ranks because routing is computed from replicated tensors.
 """
 import os
+import time
 
 import torch
 import torch.distributed as dist
@@ -241,7 +242,10 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
 
     global _DBG_LAYER
     _DBG_LAYER = self.layer_idx
+    t0 = time.perf_counter() if patches.SECT_ON else 0.0
     q_residual = self.q_a_norm(self.q_a_proj(hidden_states))
+    if patches.SECT_ON:
+        t0 = patches._mark("a.q", t0)
     _dbg(f"L{self.layer_idx}.hs_in", hidden_states)
     _dbg(f"L{self.layer_idx}.q_residual", q_residual)
     q = F.linear(q_residual, self.q_b_proj.weight).view(*input_shape, heads, hd).transpose(1, 2)
@@ -254,6 +258,8 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     _dbg(f"L{self.layer_idx}.kv", kv)
     if past_key_values is not None:
         kv = past_key_values.update(kv, kv, self.layer_idx)[0]
+    if patches.SECT_ON:
+        t0 = patches._mark("a.kv", t0)
 
     if self.compressor is not None:
         compressed_kv, block_bias = self.compressor(
@@ -262,6 +268,8 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     else:
         compressed_kv, block_bias = None, None
 
+    if patches.SECT_ON:
+        t0 = patches._mark("a.compress", t0)
     if isinstance(attention_mask, torch.Tensor):
         # The sliding-window cache returns only its trailing keys, so whenever
         # the window is full the keys are a suffix of the mask's span.
@@ -285,6 +293,8 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
                 attention_mask, (0, kv.shape[2] - attention_mask.shape[-1]), value=0.0
             )
 
+    if patches.SECT_ON:
+        t0 = patches._mark("a.mask", t0)
     attn_output, _ = hf.eager_attention_forward(
         self, q, kv, kv, attention_mask,
         dropout=0.0 if not self.training else self.attention_dropout,
@@ -294,12 +304,18 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     _dbg(f"L{self.layer_idx}.attn_out_raw", attn_output)
     attn_output = hf.apply_rotary_pos_emb(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)
 
+    if patches.SECT_ON:
+        t0 = patches._mark("a.attn", t0)
     grouped = attn_output.reshape(-1, heads * hd)
     y = F.linear(grouped, self.o_a_proj.weight)
     _dbg(f"L{self.layer_idx}.o_a", y)
     out = F.linear(y, self.o_b_proj.weight)
     _dbg(f"L{self.layer_idx}.o_b_partial", out)
+    if patches.SECT_ON:
+        t0 = patches._mark("a.oproj", t0)
     out = _sum_all_reduce(out)
+    if patches.SECT_ON:
+        t0 = patches._mark("a.reduce", t0)
     _dbg(f"L{self.layer_idx}.o_b_summed", out)
     return out.view(*input_shape, -1), None
 
