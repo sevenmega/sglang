@@ -316,6 +316,77 @@ def _mqa_attention(module, q, kv, mask):
     return torch.matmul(probs.to(q_dtype), kv)
 
 
+_MQA_WIN = 128
+_MQA_BUFS = {}
+
+_SCALE = None
+
+
+def _mqa_decode(module, q_raw, kv_raw, cos, sin, kv_full, compressed_kv, extra_lens):
+    """One launch: q/kv rope, window cache write, sink attention, inverse rope.
+
+    `my_ops.mqa_single_attention` takes the pre-rope query and key, the window
+    of cached keys as explicit slot ids (-1 = invalid, penalized) and the
+    compressed entries as a second, unrotated slot pool. It applies the rope to
+    both operands, writes the new key into its own cache, and undoes the rope on
+    the output, so the five stages of the reference path become one call.
+
+    Only the decode shape is handled here (`seq_len == 1`): the op's window is
+    a per-token index row, which prefill would have to build for every query.
+    """
+    heads, d = module._tp_heads, module.head_dim
+    batch, seq_len = q_raw.shape[0], q_raw.shape[2]
+    assert batch == 1 and seq_len == 1, "mqa_single_attention path is decode-only"
+    q3 = q_raw.transpose(1, 2).reshape(-1, heads, d).contiguous()
+    kv3 = kv_raw.reshape(-1, d).contiguous()
+
+    # The op owns its window cache; seed it with the keys already cached. The
+    # last slot is left for the new token, which the op writes itself.
+    hist = kv_full[:, :, :-1, :].reshape(-1, d)
+    n_prev = min(hist.shape[0], _MQA_WIN - 1)
+    cache = _MQA_BUFS.get((d, str(kv_raw.device)))
+    if cache is None:
+        cache = torch.empty(_MQA_WIN, d, dtype=kv_raw.dtype, device=kv_raw.device)
+        _MQA_BUFS[(d, str(kv_raw.device))] = cache
+    if n_prev:
+        cache[_MQA_WIN - 1 - n_prev : _MQA_WIN - 1].copy_(hist[-n_prev:])
+
+    n_win = n_prev + 1
+    indices = torch.full((1, _MQA_WIN), -1, dtype=torch.int32, device=kv_raw.device)
+    indices[0, _MQA_WIN - n_win :] = torch.arange(
+        _MQA_WIN - n_win, _MQA_WIN, dtype=torch.int32, device=kv_raw.device
+    )
+    # Only the first half of the interleaved table is read (one entry per pair).
+    cos2 = torch.cat([cos, cos], dim=-1).reshape(-1, cos.shape[-1] * 2).contiguous()
+    sin2 = torch.cat([sin, sin], dim=-1).reshape(-1, sin.shape[-1] * 2).contiguous()
+    lenses = torch.tensor([n_win], dtype=torch.int32, device=kv_raw.device)
+    save = torch.tensor([_MQA_WIN - 1], dtype=torch.int32, device=kv_raw.device)
+    total = torch.tensor([1], dtype=torch.int32, device=kv_raw.device)
+
+    extra_args = (None, None, None)
+    if compressed_kv is not None and compressed_kv.shape[2] > 0 and extra_lens:
+        pool = compressed_kv.reshape(-1, d).contiguous()
+        width = pool.shape[0]
+        keep = min(extra_lens, width)
+        extra_idx = torch.full((1, width), -1, dtype=torch.int32, device=pool.device)
+        # Right-aligned: the kernel reads the trailing `extra_lens` columns.
+        extra_idx[0, width - keep :] = torch.arange(
+            keep, dtype=torch.int32, device=pool.device
+        )
+        extra_args = (
+            extra_idx,
+            torch.tensor([keep], dtype=torch.int32, device=pool.device),
+            pool,
+        )
+
+    out = torch.empty(1, heads, d, dtype=kv_raw.dtype, device=kv_raw.device)
+    torch.ops.my_ops.mqa_single_attention(
+        out, q3, kv3, cos2, sin2, indices, lenses, save, total,
+        module.sinks.float().contiguous(), cache, *extra_args, module.scaling,
+    )
+    return out.reshape(batch, seq_len, heads, d).transpose(1, 2)
+
+
 def _attention_forward(self, hidden_states, position_embeddings, position_ids,
                        attention_mask, past_key_values=None, **kwargs):
     """Reference attention with query heads / o-group / o_b column sharded."""
@@ -334,19 +405,14 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     _dbg(f"L{self.layer_idx}.q_residual", q_residual)
     q = F.linear(q_residual, self.q_b_proj.weight).view(*input_shape, heads, hd).transpose(1, 2)
     q = self.q_b_norm(q)
+    q_raw = q
     if patches.SECT_ON:
         t0 = patches._mark("a.qb", t0)
-    q = hf.apply_rotary_pos_emb(q, cos, sin)
-    if patches.SECT_ON:
-        t0 = patches._mark("a.qrot", t0)
 
-    kv = self.kv_norm(self.kv_proj(hidden_states)).view(*input_shape, 1, hd).transpose(1, 2)
-    if patches.SECT_ON:
-        t0 = patches._mark("a.kvproj", t0)
-    kv = hf.apply_rotary_pos_emb(kv, cos, sin)
+    kv_raw = self.kv_norm(self.kv_proj(hidden_states)).view(*input_shape, 1, hd).transpose(1, 2)
+    kv = hf.apply_rotary_pos_emb(kv_raw, cos, sin)
     if patches.SECT_ON:
         t0 = patches._mark("a.kvrot", t0)
-    _dbg(f"L{self.layer_idx}.q", q)
     _dbg(f"L{self.layer_idx}.kv", kv)
     if past_key_values is not None:
         kv = past_key_values.update(kv, kv, self.layer_idx)[0]
@@ -362,48 +428,71 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
 
     if patches.SECT_ON:
         t0 = patches._mark("a.compress", t0)
-    if isinstance(attention_mask, torch.Tensor):
-        # The sliding-window cache returns only its trailing keys, so whenever
-        # the window is full the keys are a suffix of the mask's span.
-        if kv.shape[2] < attention_mask.shape[-1]:
-            attention_mask = attention_mask[..., -kv.shape[2] :]
-        if compressed_kv is not None:
-            kv = torch.cat([kv, compressed_kv], dim=2)
-            if kv.shape[2] > attention_mask.shape[-1]:
-                if block_bias is not None:
-                    attention_mask = torch.cat(
-                        [attention_mask, block_bias.to(attention_mask.dtype)], dim=-1
-                    )
-                else:
-                    attention_mask = F.pad(
-                        attention_mask,
-                        (0, kv.shape[2] - attention_mask.shape[-1]),
-                        value=0.0,
-                    )
-        elif kv.shape[2] > attention_mask.shape[-1]:
-            attention_mask = F.pad(
-                attention_mask, (0, kv.shape[2] - attention_mask.shape[-1]), value=0.0
-            )
 
-    if patches.SECT_ON:
-        t0 = patches._mark("a.mask", t0)
-    if os.environ.get("DSV4_SGL_MQA_ATTN", "1") != "0":
-        attn_output = _mqa_attention(self, q, kv, attention_mask)
-    else:
-        attn_output, _ = hf.eager_attention_forward(
-            self, q, kv, kv, attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling, sliding_window=self.sliding_window, s_aux=self.sinks,
-            **kwargs,
+    # Decode takes the fused core whenever the compressed entries it keeps are
+    # exactly the causal prefix (i.e. the indexer's selection is a no-op, which
+    # `_csa_compressor_forward` has already decided by handing back no bias).
+    # Every cached entry is complete, hence causal, so all of them are visible
+    # and the block bias is all zeros at decode -- no position readback needed.
+    fused = os.environ.get("DSV4_SGL_MQA_OP", "1") != "0" and hidden_states.shape[1] == 1
+    extra_lens = 0
+    if fused and compressed_kv is not None and compressed_kv.shape[2] > 0:
+        searcher = getattr(self.compressor, "indexer", None)
+        if searcher is None:
+            fused = block_bias is None
+        else:
+            fused = compressed_kv.shape[2] <= searcher.index_topk
+        extra_lens = compressed_kv.shape[2] if fused else 0
+    if fused:
+        attn_output = _mqa_decode(
+            self, q_raw, kv_raw, cos, sin, kv, compressed_kv, extra_lens
         )
-        attn_output = attn_output.transpose(1, 2)
-    if patches.SECT_ON:
-        t0 = patches._mark("a.eager", t0)
-    _dbg(f"L{self.layer_idx}.attn_out_raw", attn_output)
-    attn_output = hf.apply_rotary_pos_emb(attn_output, cos, -sin)
+        if patches.SECT_ON:
+            t0 = patches._mark("a.eager", t0)
+    else:
+        q = hf.apply_rotary_pos_emb(q_raw, cos, sin)
+        if isinstance(attention_mask, torch.Tensor):
+            # The sliding-window cache returns only its trailing keys, so
+            # whenever the window is full the keys are a suffix of the mask.
+            if kv.shape[2] < attention_mask.shape[-1]:
+                attention_mask = attention_mask[..., -kv.shape[2] :]
+            if compressed_kv is not None:
+                kv = torch.cat([kv, compressed_kv], dim=2)
+                if kv.shape[2] > attention_mask.shape[-1]:
+                    if block_bias is not None:
+                        attention_mask = torch.cat(
+                            [attention_mask, block_bias.to(attention_mask.dtype)], dim=-1
+                        )
+                    else:
+                        attention_mask = F.pad(
+                            attention_mask,
+                            (0, kv.shape[2] - attention_mask.shape[-1]),
+                            value=0.0,
+                        )
+            elif kv.shape[2] > attention_mask.shape[-1]:
+                attention_mask = F.pad(
+                    attention_mask, (0, kv.shape[2] - attention_mask.shape[-1]), value=0.0
+                )
 
-    if patches.SECT_ON:
-        t0 = patches._mark("a.irot", t0)
+        if patches.SECT_ON:
+            t0 = patches._mark("a.mask", t0)
+        if os.environ.get("DSV4_SGL_MQA_ATTN", "1") != "0":
+            attn_output = _mqa_attention(self, q, kv, attention_mask)
+        else:
+            attn_output, _ = hf.eager_attention_forward(
+                self, q, kv, kv, attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling, sliding_window=self.sliding_window, s_aux=self.sinks,
+                **kwargs,
+            )
+            attn_output = attn_output.transpose(1, 2)
+        if patches.SECT_ON:
+            t0 = patches._mark("a.eager", t0)
+        _dbg(f"L{self.layer_idx}.attn_out_raw", attn_output)
+        attn_output = hf.apply_rotary_pos_emb(attn_output, cos, -sin)
+
+        if patches.SECT_ON:
+            t0 = patches._mark("a.irot", t0)
     grouped = attn_output.transpose(1, 2).reshape(-1, heads * hd)
     y = F.linear(grouped, self.o_a_proj.weight)
     _dbg(f"L{self.layer_idx}.o_a", y)

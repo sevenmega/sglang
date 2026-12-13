@@ -147,6 +147,7 @@ def main():
     for idx in args:
         layer = _build_layer(cfg, ck, idx)
         _ab(layer, cfg, rotary, idx, "DSV4_SGL_MQA_ATTN")
+        _ab(layer, cfg, rotary, idx, "DSV4_SGL_MQA_OP")
         # 1 = full indexer, 0 = causal bias (the new default).
         _ab(layer, cfg, rotary, idx, "DSV4_SGL_INDEXER_FULL", ref="1", new="0")
         _profile(layer, cfg, rotary, idx, "1")
