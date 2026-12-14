@@ -42,6 +42,10 @@ _EXP_DEBUG = os.environ.get("DSV4_TP_EXP_DEBUG") == "1"
 # weights and block scales instead of dequantizing to bf16 for a per-expert
 # host-routed loop (9 ms/layer measured).
 _FUSED_MOE = os.environ.get("DSV4_SGL_FUSED_MOE", "1") == "1"
+# Query/key input projections through `fused_wqa_wqb_wkv_norm_forward`: the
+# checkpoint's fp8 weights run as w8a16, replacing q_a + norm + q_b + norm +
+# kv_proj + norm (six launches per layer).
+_FUSED_QKV = os.environ.get("DSV4_SGL_FUSED_QKV", "1") == "1"
 QUANT_BLOCK = 128
 
 
@@ -83,6 +87,36 @@ def _assign_slice(ck, target, key, dim, start, n):
     out.copy_(value.to(out.dtype))
 
 
+def _load_proj_fp8(ck, a, p, rank, heads, hd, cfg):
+    """The attention input projections as the fused kernel wants them.
+
+    `wq_a` and `wkv` become one [q_lora_rank + head_dim, hidden] operand (the
+    kernel splits them at `q_lora_rank`), and `wq_b` keeps only this rank's
+    head rows. Scales are bf16 here, unlike the MoE path's fp32.
+    """
+    qa_w = ck.raw(f"{p}.attn.wq_a.weight")
+    qa_s = ck.raw(f"{p}.attn.wq_a.scale")
+    kv_w = ck.raw(f"{p}.attn.wkv.weight")
+    kv_s = ck.raw(f"{p}.attn.wkv.scale")
+    qb_w = ck.raw(f"{p}.attn.wq_b.weight")
+    qb_s = ck.raw(f"{p}.attn.wq_b.scale")
+    rows = heads * hd
+    nb = QUANT_BLOCK
+    a.register_buffer("qkv_w", torch.cat([qa_w, kv_w], dim=0).contiguous(), persistent=False)
+    a.register_buffer(
+        "qkv_s", torch.cat([qa_s, kv_s], dim=0).to(torch.bfloat16).contiguous(),
+        persistent=False,
+    )
+    a.register_buffer(
+        "qb_w", qb_w[rank * rows : (rank + 1) * rows].contiguous(), persistent=False
+    )
+    a.register_buffer(
+        "qb_s",
+        qb_s[rank * rows // nb : (rank + 1) * rows // nb].to(torch.bfloat16).contiguous(),
+        persistent=False,
+    )
+
+
 def load_layer(ck, layer, idx, cfg, rank, world):
     """Fill `layer` with this rank's slices of decoder layer `idx`.
 
@@ -108,6 +142,8 @@ def load_layer(ck, layer, idx, cfg, rank, world):
                   rank * cfg.o_lora_rank, cfg.o_lora_rank)
     _assign_slice(ck, a.o_b_proj.weight, f"{p}.attn.wo_b.weight", 1,
                   rank * cfg.o_lora_rank, cfg.o_lora_rank)
+    if _FUSED_QKV:
+        _load_proj_fp8(ck, a, p, rank, heads, hd, cfg)
 
     if a.compressor is not None:
         comp_map = {
@@ -436,6 +472,23 @@ def _mqa_decode(module, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv, ext
     return out.reshape(batch, seq_len, heads, d).transpose(1, 2)
 
 
+def _needs_residual(self, cache_layer, hidden_states):
+    """Whether `q_a_proj`'s output is still needed alongside the fused op.
+
+    Only the CSA indexer reads it, and only once its selection stops being a
+    no-op. Prefill keeps it (the compressed length changes by more than one).
+    """
+    searcher = getattr(self.compressor, "indexer", None) if self.compressor is not None else None
+    if searcher is None or hidden_states.shape[1] > 1:
+        return searcher is not None
+    # Mirror `_csa_compressor_forward`'s selection rule, including the switch
+    # that forces it: whichever way the indexer decides, it needs the residual.
+    entries = cache_layer.entry_count.get("indexer", 0) if cache_layer is not None else 0
+    if os.environ.get("DSV4_SGL_INDEXER_FULL") == "1":
+        return True
+    return entries + 1 > searcher.index_topk
+
+
 def _attention_forward(self, hidden_states, position_embeddings, position_ids,
                        attention_mask, past_key_values=None, **kwargs):
     """Reference attention with query heads / o-group / o_b column sharded."""
@@ -447,20 +500,35 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     global _DBG_LAYER
     _DBG_LAYER = self.layer_idx
     t0 = time.perf_counter() if patches.SECT_ON else 0.0
-    q_residual = self.q_a_norm(self.q_a_proj(hidden_states))
+    cache_layer = past_key_values.layers[self.layer_idx] if past_key_values is not None else None
+    # The buffers are loaded from the env at import; the forward reads it per
+    # call so one process can A/B the two paths.
+    fused_proj = (hasattr(self, "qkv_w")
+                  and os.environ.get("DSV4_SGL_FUSED_QKV", "1") != "0")
+    q_residual = None
+    if not fused_proj or _needs_residual(self, cache_layer, hidden_states):
+        q_residual = self.q_a_norm(self.q_a_proj(hidden_states))
     if patches.SECT_ON:
         t0 = patches._mark("a.q", t0)
     _dbg(f"L{self.layer_idx}.hs_in", hidden_states)
     _dbg(f"L{self.layer_idx}.q_residual", q_residual)
-    q = F.linear(q_residual, self.q_b_proj.weight).view(*input_shape, heads, hd).transpose(1, 2)
-    q = self.q_b_norm(q)
-    q_raw = q
+    if fused_proj:
+        q_out, kv_out = torch.ops.my_ops.fused_wqa_wqb_wkv_norm_forward(
+            hidden_states.reshape(-1, hidden_states.shape[-1]),
+            self.qkv_w, self.qkv_s,
+            self.q_a_norm.weight.detach(), self.kv_norm.weight.detach(),
+            self.qb_w, self.qb_s,
+            self.q_a_proj.weight.shape[0], hd, heads, QUANT_BLOCK,
+            self.q_a_norm.variance_epsilon,
+        )
+        q_raw = q_out.view(*input_shape, heads, hd).transpose(1, 2)
+        kv_raw = kv_out.view(*input_shape, 1, hd).transpose(1, 2)
+    else:
+        q = F.linear(q_residual, self.q_b_proj.weight).view(*input_shape, heads, hd).transpose(1, 2)
+        q_raw = self.q_b_norm(q)
+        kv_raw = self.kv_norm(self.kv_proj(hidden_states)).view(*input_shape, 1, hd).transpose(1, 2)
     if patches.SECT_ON:
         t0 = patches._mark("a.qb", t0)
-
-    kv_raw = self.kv_norm(self.kv_proj(hidden_states)).view(*input_shape, 1, hd).transpose(1, 2)
-    if patches.SECT_ON:
-        t0 = patches._mark("a.kvproj", t0)
 
     if self.compressor is not None:
         compressed_kv, block_bias = self.compressor(
@@ -492,14 +560,12 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     if fused:
         # The op keeps its own window, so neither the rope nor the reference
         # cache is touched on this path (prefill seeds the window instead).
-        cache_layer = past_key_values.layers[self.layer_idx] if past_key_values is not None else None
         attn_output = _mqa_decode(
             self, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv, extra_lens
         )
         if patches.SECT_ON:
             t0 = patches._mark("a.eager", t0)
     else:
-        cache_layer = past_key_values.layers[self.layer_idx] if past_key_values is not None else None
         if cache_layer is not None and hidden_states.shape[1] == 1:
             _restore_ref_cache(cache_layer)
         kv = hf.apply_rotary_pos_emb(kv_raw, cos, sin)

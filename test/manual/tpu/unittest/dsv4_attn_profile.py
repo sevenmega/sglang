@@ -51,9 +51,9 @@ class _LenCache(DynamicCache):
 
 def _build_layer(cfg, ck, idx):
     layer = hf.DeepseekV4DecoderLayer(cfg, idx).eval().to(torch.bfloat16)
-    tp.load_layer(ck, layer, idx, cfg, 0, 1)
-    # Cut to one rank of the real TP=8 layout: the projections, head count and
-    # sinks then match serving, so the per-op costs do too.
+    # One rank of the real TP=8 layout, at both load and shard time: the
+    # projections, head count and sinks then match serving, so per-op costs do.
+    tp.load_layer(ck, layer, idx, cfg, 0, 8)
     tp.shard_layer(layer, cfg, 0, 8)
     loader.upload(layer, DEV)
     return layer
