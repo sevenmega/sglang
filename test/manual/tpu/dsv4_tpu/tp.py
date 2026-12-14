@@ -388,6 +388,33 @@ def _seed_mqa_win(cache_layer, keys):
     cache_layer._mqa_n = total
 
 
+def batch_decode_ok(layers, caches):
+    """Whether the whole decode batch can share one pass through the layers.
+
+    Needs the fused core (it takes one row per request) and the fused
+    projections -- the batched compressor call has no `q_residual` to pass --
+    and every CSA layer below its selection limit, where all cached entries
+    are causally visible so the per-row pools carry no bias.
+    """
+    if os.environ.get("DSV4_SGL_MQA_OP", "1") == "0":
+        return False
+    if os.environ.get("DSV4_SGL_INDEXER_FULL") == "1":
+        return False
+    for layer in layers:
+        attn = layer.self_attn
+        if not hasattr(attn, "qkv_w"):
+            return False
+        searcher = getattr(attn.compressor, "indexer", None) if attn.compressor is not None else None
+        if searcher is None:
+            continue
+        limit = int(os.environ.get("DSV4_SGL_MQA_OP_MAX", "0")) or searcher.index_topk
+        for c in caches:
+            entries = c.layers[attn.layer_idx].entry_count.get("indexer", 0)
+            if entries + 1 > limit:
+                return False
+    return True
+
+
 def _restore_ref_cache(cache_layer):
     """Refill the reference cache when the fused path stops running.
 
@@ -396,7 +423,7 @@ def _restore_ref_cache(cache_layer):
     masks every key beyond `sliding_window` -- and the ring holds exactly that,
     so it is rebuilt from the ring rather than from a kept-along history.
     """
-    n = cache_layer._mqa_n
+    n = getattr(cache_layer, "_mqa_n", 0)
     if n <= 0 or cache_layer.cumulative_length == n:
         return
     keep = min(n, _MQA_WIN)
@@ -500,7 +527,9 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     global _DBG_LAYER
     _DBG_LAYER = self.layer_idx
     t0 = time.perf_counter() if patches.SECT_ON else 0.0
-    cache_layer = past_key_values.layers[self.layer_idx] if past_key_values is not None else None
+    batched = isinstance(past_key_values, (list, tuple))
+    cache_layer = (None if batched or past_key_values is None
+                   else past_key_values.layers[self.layer_idx])
     # The buffers are loaded from the env at import; the forward reads it per
     # call so one process can A/B the two paths.
     fused_proj = (hasattr(self, "qkv_w")
@@ -529,6 +558,37 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
         kv_raw = self.kv_norm(self.kv_proj(hidden_states)).view(*input_shape, 1, hd).transpose(1, 2)
     if patches.SECT_ON:
         t0 = patches._mark("a.qb", t0)
+
+    if batched:
+        # One row per request. The fused core indexes a single cache by slot
+        # id and does not mix rows, so each request keeps its own call; the
+        # projections around it and everything downstream run once for the
+        # whole batch.
+        outs = []
+        for r in range(hidden_states.shape[0]):
+            comp, extra_lens = None, 0
+            if self.compressor is not None:
+                comp, _ = self.compressor(
+                    hidden_states[r : r + 1], None, position_ids[r : r + 1],
+                    past_key_values[r], self.layer_idx,
+                )
+                if comp is not None and comp.shape[2] > 0:
+                    searcher = getattr(self.compressor, "indexer", None)
+                    limit = (int(os.environ.get("DSV4_SGL_MQA_OP_MAX", "0"))
+                             or (searcher.index_topk if searcher is not None else 0))
+                    if searcher is not None and comp.shape[2] > limit:
+                        raise RuntimeError("batched decode past the indexer limit")
+                    extra_lens = comp.shape[2]
+            c = past_key_values[r]
+            outs.append(_mqa_decode(
+                self, q_raw[r : r + 1], kv_raw[r : r + 1],
+                cos[r : r + 1], sin[r : r + 1],
+                c.layers[self.layer_idx], comp, extra_lens,
+            ))
+        attn_output = torch.cat(outs, dim=0)
+        if patches.SECT_ON:
+            t0 = patches._mark("a.eager", t0)
+        return _attn_tail(self, attn_output, input_shape, heads, hd, t0)
 
     if self.compressor is not None:
         compressed_kv, block_bias = self.compressor(
@@ -621,6 +681,11 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
 
         if patches.SECT_ON:
             t0 = patches._mark("a.irot", t0)
+    return _attn_tail(self, attn_output, input_shape, heads, hd, t0)
+
+
+def _attn_tail(self, attn_output, input_shape, heads, hd, t0):
+    """Grouped output projection, its row-parallel half, and the TP sum."""
     grouped = attn_output.transpose(1, 2).reshape(-1, heads * hd)
     y = F.linear(grouped, self.o_a_proj.weight)
     _dbg(f"L{self.layer_idx}.o_a", y)

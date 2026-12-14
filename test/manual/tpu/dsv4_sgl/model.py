@@ -280,6 +280,12 @@ class DeepseekV4ForCausalLM(nn.Module):
         logits_rows = []
         with retain.Guard() as guard:
             self._probe_collective()
+            if mode.is_decode() and len(rids) > 1:
+                caches = [self._cache_for(rid) for rid in rids]
+                if tp.batch_decode_ok(self._layers, caches):
+                    logits = self._forward_batch(ids_flat, caches, guard)
+                    self._prune_caches(rids)
+                    return LogitsProcessorOutput(next_token_logits=logits)
             off = 0
             for rid, n, is_fresh in zip(rids, lens, fresh):
                 row = ids_flat[off : off + n]
@@ -296,11 +302,36 @@ class DeepseekV4ForCausalLM(nn.Module):
             logits = torch.cat([r.cpu() for r in logits_rows], 0).to(self._device())
         return LogitsProcessorOutput(next_token_logits=logits)
 
+    def _cache_for(self, rid):
+        cache = self._caches.get(rid)
+        if cache is None:
+            cache = DynamicCache(config=self.config)
+            self._caches[rid] = cache
+        return cache
+
+    def _forward_batch(self, ids_flat, caches, guard):
+        """One pass for the whole decode batch, one row per request.
+
+        Every request keeps its own cache; the layers take the list and each
+        attention row comes from its own request's window and compressed
+        entries, so a decode step costs one traversal instead of one per
+        request.
+        """
+        b = len(caches)
+        ids = patches._stage(ids_flat.view(b, 1), self._device())
+        past = torch.tensor([c.get_seq_length() for c in caches], dtype=torch.long)
+        pos = patches._stage(past.unsqueeze(1), self._device())
+        hs = self._embed(ids)
+        hs = hs.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
+        hs = self._run_layers(hs, ids, pos, None, caches, guard)
+        logits = self._head(self._norm(self._hc_head(hs)))
+        return logits[:, -1].float()
+
     def _forward_seq(self, rid, row, fresh, guard):
         """Run one request's `row` new tokens; returns its last-position logits."""
         ids = patches._stage(row.view(1, -1), self._device())
-        cache = self._caches.get(rid)
-        if cache is None or fresh:
+        cache = self._cache_for(rid)
+        if fresh:
             cache = DynamicCache(config=self.config)
             self._caches[rid] = cache
         past = cache.get_seq_length()
@@ -362,7 +393,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             for k in ("main", "compress")
         }
         _trace("pe done")
-        mask_dev = patches._stage(mask, hs.device)
+        mask_dev = None if mask is None else patches._stage(mask, hs.device)
         timing = os.environ.get("DSV4_SGL_TIMING") == "1"
         # Draining the retain guard every layer is worth 5x on a decode step
         # (13.5 s -> 2.7 s at TP=8). Without it every intermediate of the
