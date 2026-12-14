@@ -562,7 +562,8 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
     _DBG_LAYER = self.layer_idx
     t0 = time.perf_counter() if patches.SECT_ON else 0.0
     batched = isinstance(past_key_values, (list, tuple))
-    cache_layer = (None if batched or past_key_values is None
+    packed = isinstance(past_key_values, PackedBatch)
+    cache_layer = (None if batched or packed or past_key_values is None
                    else past_key_values.layers[self.layer_idx])
     # The buffers are loaded from the env at import; the forward reads it per
     # call so one process can A/B the two paths.
@@ -592,6 +593,42 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
         kv_raw = self.kv_norm(self.kv_proj(hidden_states)).view(*input_shape, 1, hd).transpose(1, 2)
     if patches.SECT_ON:
         t0 = patches._mark("a.qb", t0)
+
+    if packed:
+        # Packed prefills: the projections above already covered every row;
+        # each request's segment then gets its own compressor and attention
+        # call, and the tail runs once for the whole pack.
+        pb = past_key_values
+        cdl = self.compressor
+        ckv = cgate = ikv = igate = None
+        if cdl is not None:
+            ckv = cdl.kv_proj(hidden_states)
+            cgate = cdl.gate_proj(hidden_states)
+            if hasattr(cdl, "indexer"):
+                ikv = cdl.indexer.kv_proj(hidden_states)
+                igate = cdl.indexer.gate_proj(hidden_states)
+        outs = []
+        for r, (s, e) in enumerate(pb.segs):
+            comp = bias = None
+            if cdl is not None:
+                comp, bias = cdl(
+                    hidden_states[:, s:e], None, position_ids[:, s:e],
+                    pb.caches[r], self.layer_idx, need_bias=True,
+                    kv=None if ckv is None else ckv[:, s:e],
+                    gate=None if cgate is None else cgate[:, s:e],
+                    ikv=None if ikv is None else ikv[:, s:e],
+                    igate=None if igate is None else igate[:, s:e],
+                )
+            # `attention_mask` is the staged list; `pb.masks` is the host copy.
+            mask_r = attention_mask[r] if isinstance(attention_mask, list) else pb.masks[r]
+            outs.append(_classic_attention(
+                self, q_raw[:, :, s:e], kv_raw[:, :, s:e],
+                cos[:, s:e], sin[:, s:e], pb.caches[r], mask_r, comp, bias,
+            ))
+        attn_output = torch.cat(outs, dim=2)
+        if patches.SECT_ON:
+            t0 = patches._mark("a.eager", t0)
+        return _attn_tail(self, attn_output, input_shape, heads, hd, t0)
 
     if batched:
         # One row per request. The fused core indexes a single cache by slot
@@ -677,62 +714,100 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
         if patches.SECT_ON:
             t0 = patches._mark("a.eager", t0)
     else:
-        if cache_layer is not None and hidden_states.shape[1] == 1:
-            _restore_ref_cache(cache_layer)
-        kv = hf.apply_rotary_pos_emb(kv_raw, cos, sin)
-        if patches.SECT_ON:
-            t0 = patches._mark("a.kvrot", t0)
-        _dbg(f"L{self.layer_idx}.kv", kv)
-        if past_key_values is not None:
-            kv = past_key_values.update(kv, kv, self.layer_idx)[0]
-            if hidden_states.shape[1] > 1:
-                _seed_mqa_win(past_key_values.layers[self.layer_idx], kv)
-        if patches.SECT_ON:
-            t0 = patches._mark("a.cache", t0)
-        q = hf.apply_rotary_pos_emb(q_raw, cos, sin)
-        if isinstance(attention_mask, torch.Tensor):
-            # The sliding-window cache returns only its trailing keys, so
-            # whenever the window is full the keys are a suffix of the mask.
-            if kv.shape[2] < attention_mask.shape[-1]:
-                attention_mask = attention_mask[..., -kv.shape[2] :]
-            if compressed_kv is not None:
-                kv = torch.cat([kv, compressed_kv], dim=2)
-                if kv.shape[2] > attention_mask.shape[-1]:
-                    if block_bias is not None:
-                        attention_mask = torch.cat(
-                            [attention_mask, block_bias.to(attention_mask.dtype)], dim=-1
-                        )
-                    else:
-                        attention_mask = F.pad(
-                            attention_mask,
-                            (0, kv.shape[2] - attention_mask.shape[-1]),
-                            value=0.0,
-                        )
-            elif kv.shape[2] > attention_mask.shape[-1]:
-                attention_mask = F.pad(
-                    attention_mask, (0, kv.shape[2] - attention_mask.shape[-1]), value=0.0
-                )
-
-        if patches.SECT_ON:
-            t0 = patches._mark("a.mask", t0)
-        if os.environ.get("DSV4_SGL_MQA_ATTN", "1") != "0":
-            attn_output = _mqa_attention(self, q, kv, attention_mask)
-        else:
-            attn_output, _ = hf.eager_attention_forward(
-                self, q, kv, kv, attention_mask,
-                dropout=0.0 if not self.training else self.attention_dropout,
-                scaling=self.scaling, sliding_window=self.sliding_window, s_aux=self.sinks,
-                **kwargs,
-            )
-            attn_output = attn_output.transpose(1, 2)
+        attn_output = _classic_attention(
+            self, q_raw, kv_raw, cos, sin, past_key_values, attention_mask,
+            compressed_kv, block_bias,
+        )
         if patches.SECT_ON:
             t0 = patches._mark("a.eager", t0)
-        _dbg(f"L{self.layer_idx}.attn_out_raw", attn_output)
-        attn_output = hf.apply_rotary_pos_emb(attn_output, cos, -sin)
-
-        if patches.SECT_ON:
-            t0 = patches._mark("a.irot", t0)
     return _attn_tail(self, attn_output, input_shape, heads, hd, t0)
+
+class PackedBatch:
+    """Several fresh prefills packed end to end into one set of rows.
+
+    Attention stays per request segment -- each needs its own cache and mask --
+    while the projections, the MoE and the stream mixes run once for every
+    token, so a layer reads its expert weights once instead of once per
+    request. `segs[r]` is request `r`'s (start, end) in the packed rows.
+    """
+
+    def __init__(self, caches, segs, masks):
+        self.caches = caches
+        self.segs = segs
+        self.masks = masks
+
+
+def batch_prefill_ok(layers, lens, caches):
+    """Whether several prefills can share one pass.
+
+    Needs the fused projections (the packed compressor call has no
+    `q_residual`), and every CSA layer must stay below its selection limit
+    after this prefill, where all entries are causally visible and the
+    selection is a no-op.
+    """
+    if os.environ.get("DSV4_SGL_MQA_OP", "1") == "0":
+        return False
+    if os.environ.get("DSV4_SGL_INDEXER_FULL") == "1":
+        return False
+    for layer in layers:
+        attn = layer.self_attn
+        if not hasattr(attn, "qkv_w"):
+            return False
+        searcher = getattr(attn.compressor, "indexer", None) if attn.compressor is not None else None
+        if searcher is None:
+            continue
+        limit = int(os.environ.get("DSV4_SGL_MQA_OP_MAX", "0")) or searcher.index_topk
+        rate = attn.compressor.compress_rate
+        for n, c in zip(lens, caches):
+            entries = c.layers[attn.layer_idx].entry_count.get("indexer", 0)
+            if entries + (n + rate - 1) // rate > limit:
+                return False
+    return True
+
+
+def _classic_attention(self, q_raw, kv_raw, cos, sin, cache, mask, compressed_kv, block_bias):
+    """Five-stage reference attention over one request's rows and its own cache.
+
+    Shared by the single-request path and by packed prefill, where each
+    request's segment goes through here on its own cache and mask while the
+    projections around it and the layers after it run on all rows at once.
+    """
+    cache_layer = cache.layers[self.layer_idx] if cache is not None else None
+    if cache_layer is not None and q_raw.shape[2] == 1:
+        _restore_ref_cache(cache_layer)
+    kv = hf.apply_rotary_pos_emb(kv_raw, cos, sin)
+    _dbg(f"L{self.layer_idx}.kv", kv)
+    if cache is not None:
+        kv = cache.update(kv, kv, self.layer_idx)[0]
+        if q_raw.shape[2] > 1:
+            _seed_mqa_win(cache.layers[self.layer_idx], kv)
+    q = hf.apply_rotary_pos_emb(q_raw, cos, sin)
+    if isinstance(mask, torch.Tensor):
+        # The sliding-window cache returns only its trailing keys, so whenever
+        # the window is full the keys are a suffix of the mask's span.
+        if kv.shape[2] < mask.shape[-1]:
+            mask = mask[..., -kv.shape[2] :]
+        if compressed_kv is not None:
+            kv = torch.cat([kv, compressed_kv], dim=2)
+            if kv.shape[2] > mask.shape[-1]:
+                if block_bias is not None:
+                    mask = torch.cat([mask, block_bias.to(mask.dtype)], dim=-1)
+                else:
+                    mask = F.pad(mask, (0, kv.shape[2] - mask.shape[-1]), value=0.0)
+        elif kv.shape[2] > mask.shape[-1]:
+            mask = F.pad(mask, (0, kv.shape[2] - mask.shape[-1]), value=0.0)
+
+    if os.environ.get("DSV4_SGL_MQA_ATTN", "1") != "0":
+        attn_output = _mqa_attention(self, q, kv, mask)
+    else:
+        attn_output, _ = hf.eager_attention_forward(
+            self, q, kv, kv, mask,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling, sliding_window=self.sliding_window, s_aux=self.sinks,
+        )
+        attn_output = attn_output.transpose(1, 2)
+    _dbg(f"L{self.layer_idx}.attn_out_raw", attn_output)
+    return hf.apply_rotary_pos_emb(attn_output, cos, -sin)
 
 
 def _attn_tail(self, attn_output, input_shape, heads, hd, t0):

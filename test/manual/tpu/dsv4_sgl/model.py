@@ -286,6 +286,22 @@ class DeepseekV4ForCausalLM(nn.Module):
                     logits = self._forward_batch(ids_flat, caches, guard)
                     self._prune_caches(rids)
                     return LogitsProcessorOutput(next_token_logits=logits)
+            if mode.is_extend() and len(rids) > 1 and all(fresh):
+                rows = []
+                off = 0
+                for n in lens:
+                    rows.append(ids_flat[off : off + n])
+                    off += n
+                caches = [DynamicCache(config=self.config) for _ in rids]
+                if tp.batch_prefill_ok(self._layers, lens, caches):
+                    for rid, c in zip(rids, caches):
+                        self._caches[rid] = c
+                    rows_out = self._forward_extend_batch(rows, caches, guard)
+                    logits = torch.cat([r.unsqueeze(0) for r in rows_out], 0).to(
+                        self._device()
+                    )
+                    self._prune_caches(rids)
+                    return LogitsProcessorOutput(next_token_logits=logits)
             off = 0
             for rid, n, is_fresh in zip(rids, lens, fresh):
                 row = ids_flat[off : off + n]
@@ -326,6 +342,31 @@ class DeepseekV4ForCausalLM(nn.Module):
         hs = self._run_layers(hs, ids, pos, None, caches, guard)
         logits = self._head(self._norm(self._hc_head(hs)))
         return logits[:, -1].float()
+
+    def _forward_extend_batch(self, rows, caches, guard):
+        """One pass for several fresh prefills, packed end to end.
+
+        Attention runs per request segment (each needs its own cache and mask);
+        the projections, MoE and stream mixes run once for every packed token,
+        which is what makes a layer read its expert weights once instead of
+        once per request. Returns each request's last-position logits.
+        """
+        lens = [r.numel() for r in rows]
+        ids = patches._stage(torch.cat(rows).view(1, -1), self._device())
+        past = torch.tensor([c.get_seq_length() for c in caches], dtype=torch.long)
+        pos = torch.cat([torch.arange(n) + p for n, p in zip(lens, past)])
+        pos_dev = patches._stage(pos.view(1, -1), self._device())
+        masks = [self._make_mask(n, int(p))[1] for n, p in zip(lens, past)]
+        segs, off = [], 0
+        for n in lens:
+            segs.append((off, off + n))
+            off += n
+        hs = self._embed(ids)
+        hs = hs.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
+        packed = tp.PackedBatch(caches, segs, masks)
+        hs = self._run_layers(hs, ids, pos_dev, masks, packed, guard)
+        logits = self._head(self._norm(self._hc_head(hs)))
+        return [logits[0, e - 1].float() for _s, e in segs]
 
     def _forward_seq(self, rid, row, fresh, guard):
         """Run one request's `row` new tokens; returns its last-position logits."""
@@ -393,7 +434,10 @@ class DeepseekV4ForCausalLM(nn.Module):
             for k in ("main", "compress")
         }
         _trace("pe done")
-        mask_dev = None if mask is None else patches._stage(mask, hs.device)
+        if isinstance(mask, list):
+            mask_dev = [patches._stage(m, hs.device) for m in mask]
+        else:
+            mask_dev = None if mask is None else patches._stage(mask, hs.device)
         timing = os.environ.get("DSV4_SGL_TIMING") == "1"
         # Draining the retain guard every layer is worth 5x on a decode step
         # (13.5 s -> 2.7 s at TP=8). Without it every intermediate of the

@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Serve the real DeepSeek-V4-Flash-FP8 checkpoint through launch_server.
 #
-# Weight load is ~17 min; free memory is ~42 GB/rank at TP=8, so the KV pool
-# needs --mem-fraction-static >= 0.62 (the pool itself is unused -- the adapter
-# keeps HF DynamicCache per request).
+# Weight load is ~7-17 min (page cache decides); the fp8 expert weights leave
+# ~40 GB/rank resident at TP=8, so --mem-fraction-static 0.70 fits (the pool
+# itself is unused -- the adapter keeps its own caches per request).
 #
 #   test/manual/tpu/dsv4_server.sh [port] [extra launch_server args...]
 #
-# The adapter runs the body once per request per step, so keep
-# --max-running-requests small: two concurrent requests double the decode cost.
+# Decode is batched across requests, so concurrency amortises instead of
+# multiplying: eight pumped requests measured 1.77 s/token each, where running
+# them one at a time costs 4.4 s. Prefill is still one request at a time
+# (~1.3 s per 64 tokens), which is what TTFT pays under a burst.
 set -euo pipefail
 
 PORT=${1:-30077}
@@ -25,9 +27,9 @@ export LOCAL_WORLD_SIZE=${LOCAL_WORLD_SIZE:-8}
 exec python -m sglang.launch_server \
   --model-path /data/models/DeepSeek-V4-Flash-FP8 \
   --tp 8 \
-  --mem-fraction-static 0.65 \
+  --mem-fraction-static 0.70 \
   --context-length 2048 \
-  --max-running-requests 2 \
+  --max-running-requests 8 \
   --disable-radix-cache \
   --port "$PORT" \
   --watchdog-timeout 1200 \
