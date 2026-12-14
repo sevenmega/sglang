@@ -317,12 +317,65 @@ def _mqa_attention(module, q, kv, mask):
 
 
 _MQA_WIN = 128
-_MQA_BUFS = {}
-
-_SCALE = None
 
 
-def _mqa_decode(module, q_raw, kv_raw, cos, sin, kv_full, compressed_kv, extra_lens):
+def _win_of(cache_layer, d, dtype, device):
+    """The op's own window cache for one request and layer, created on demand.
+
+    Decode no longer reads the reference cache at all: the op keeps the roped
+    keys in a ring of `sliding_window` slots and writes each new key itself, so
+    the per-step rope and the growing history copy disappear.
+    """
+    win = getattr(cache_layer, "_mqa_win", None)
+    if win is None:
+        win = torch.zeros(_MQA_WIN, d, dtype=dtype, device=device)
+        cache_layer._mqa_win = win
+        cache_layer._mqa_n = 0
+    return win
+
+
+def _seed_mqa_win(cache_layer, keys):
+    """After a prefill, place the trailing window of `keys` in its ring slots.
+
+    `keys` is the roped history [1, 1, L, D]; slot `p % sliding_window` holds
+    position `p`. The slot range wraps at most once, so two copies cover it.
+    """
+    win = _win_of(cache_layer, keys.shape[-1], keys.dtype, keys.device)
+    total = keys.shape[2]
+    take = min(total, _MQA_WIN)
+    tail = keys[:, :, total - take :, :].reshape(take, keys.shape[-1])
+    start = (total - take) % _MQA_WIN
+    first = min(take, _MQA_WIN - start)
+    win[start : start + first].copy_(tail[:first])
+    if take > first:
+        win[: take - first].copy_(tail[first:])
+    cache_layer._mqa_n = total
+
+
+def _restore_ref_cache(cache_layer):
+    """Refill the reference cache when the fused path stops running.
+
+    The fused steps never write to it, so it lags behind by however many
+    decodes ran. Only the trailing window matters -- the reference attention
+    masks every key beyond `sliding_window` -- and the ring holds exactly that,
+    so it is rebuilt from the ring rather than from a kept-along history.
+    """
+    n = cache_layer._mqa_n
+    if n <= 0 or cache_layer.cumulative_length == n:
+        return
+    keep = min(n, _MQA_WIN)
+    start = (n - keep) % _MQA_WIN
+    win = cache_layer._mqa_win
+    parts = [win[start:], win[:start]]
+    rows = torch.cat([p for p in parts if p.shape[0]], dim=0)[:keep]
+    # The reference cache keeps `sliding_window - 1` rows, so match it.
+    rows = rows[-_MQA_WIN + 1 :]
+    cache_layer.keys = rows.unsqueeze(0).unsqueeze(0).contiguous()
+    cache_layer.values = cache_layer.keys
+    cache_layer.cumulative_length = n
+
+
+def _mqa_decode(module, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv, extra_lens):
     """One launch: q/kv rope, window cache write, sink attention, inverse rope.
 
     `my_ops.mqa_single_attention` takes the pre-rope query and key, the window
@@ -340,27 +393,23 @@ def _mqa_decode(module, q_raw, kv_raw, cos, sin, kv_full, compressed_kv, extra_l
     q3 = q_raw.transpose(1, 2).reshape(-1, heads, d).contiguous()
     kv3 = kv_raw.reshape(-1, d).contiguous()
 
-    # The op owns its window cache; seed it with the keys already cached. The
-    # last slot is left for the new token, which the op writes itself.
-    hist = kv_full[:, :, :-1, :].reshape(-1, d)
-    n_prev = min(hist.shape[0], _MQA_WIN - 1)
-    cache = _MQA_BUFS.get((d, str(kv_raw.device)))
-    if cache is None:
-        cache = torch.empty(_MQA_WIN, d, dtype=kv_raw.dtype, device=kv_raw.device)
-        _MQA_BUFS[(d, str(kv_raw.device))] = cache
-    if n_prev:
-        cache[_MQA_WIN - 1 - n_prev : _MQA_WIN - 1].copy_(hist[-n_prev:])
-
-    n_win = n_prev + 1
+    cache = _win_of(cache_layer, d, kv_raw.dtype, kv_raw.device)
+    n = cache_layer._mqa_n
+    # The new token goes to slot `n % win`; the window is the trailing run of
+    # positions that ends there, at most `win` of them.
+    keep = min(n + 1, _MQA_WIN)
+    slots = [(n - keep + 1 + i) % _MQA_WIN for i in range(keep)]
     indices = torch.full((1, _MQA_WIN), -1, dtype=torch.int32, device=kv_raw.device)
-    indices[0, _MQA_WIN - n_win :] = torch.arange(
-        _MQA_WIN - n_win, _MQA_WIN, dtype=torch.int32, device=kv_raw.device
+    indices[0, _MQA_WIN - keep :] = torch.tensor(
+        slots, dtype=torch.int32, device=kv_raw.device
     )
+    save = torch.tensor([n % _MQA_WIN], dtype=torch.int32, device=kv_raw.device)
+    cache_layer._mqa_n = n + 1
+
     # Only the first half of the interleaved table is read (one entry per pair).
     cos2 = torch.cat([cos, cos], dim=-1).reshape(-1, cos.shape[-1] * 2).contiguous()
     sin2 = torch.cat([sin, sin], dim=-1).reshape(-1, sin.shape[-1] * 2).contiguous()
-    lenses = torch.tensor([n_win], dtype=torch.int32, device=kv_raw.device)
-    save = torch.tensor([_MQA_WIN - 1], dtype=torch.int32, device=kv_raw.device)
+    lenses = torch.tensor([keep], dtype=torch.int32, device=kv_raw.device)
     total = torch.tensor([1], dtype=torch.int32, device=kv_raw.device)
 
     extra_args = (None, None, None)
@@ -410,14 +459,8 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
         t0 = patches._mark("a.qb", t0)
 
     kv_raw = self.kv_norm(self.kv_proj(hidden_states)).view(*input_shape, 1, hd).transpose(1, 2)
-    kv = hf.apply_rotary_pos_emb(kv_raw, cos, sin)
     if patches.SECT_ON:
-        t0 = patches._mark("a.kvrot", t0)
-    _dbg(f"L{self.layer_idx}.kv", kv)
-    if past_key_values is not None:
-        kv = past_key_values.update(kv, kv, self.layer_idx)[0]
-    if patches.SECT_ON:
-        t0 = patches._mark("a.cache", t0)
+        t0 = patches._mark("a.kvproj", t0)
 
     if self.compressor is not None:
         compressed_kv, block_bias = self.compressor(
@@ -441,15 +484,34 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
         if searcher is None:
             fused = block_bias is None
         else:
-            fused = compressed_kv.shape[2] <= searcher.index_topk
+            # 0 (the default) means "the indexer's own limit". A smaller value
+            # forces the hand-back earlier, which is how the fallback is tested.
+            limit = int(os.environ.get("DSV4_SGL_MQA_OP_MAX", "0")) or searcher.index_topk
+            fused = compressed_kv.shape[2] <= limit
         extra_lens = compressed_kv.shape[2] if fused else 0
     if fused:
+        # The op keeps its own window, so neither the rope nor the reference
+        # cache is touched on this path (prefill seeds the window instead).
+        cache_layer = past_key_values.layers[self.layer_idx] if past_key_values is not None else None
         attn_output = _mqa_decode(
-            self, q_raw, kv_raw, cos, sin, kv, compressed_kv, extra_lens
+            self, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv, extra_lens
         )
         if patches.SECT_ON:
             t0 = patches._mark("a.eager", t0)
     else:
+        cache_layer = past_key_values.layers[self.layer_idx] if past_key_values is not None else None
+        if cache_layer is not None and hidden_states.shape[1] == 1:
+            _restore_ref_cache(cache_layer)
+        kv = hf.apply_rotary_pos_emb(kv_raw, cos, sin)
+        if patches.SECT_ON:
+            t0 = patches._mark("a.kvrot", t0)
+        _dbg(f"L{self.layer_idx}.kv", kv)
+        if past_key_values is not None:
+            kv = past_key_values.update(kv, kv, self.layer_idx)[0]
+            if hidden_states.shape[1] > 1:
+                _seed_mqa_win(past_key_values.layers[self.layer_idx], kv)
+        if patches.SECT_ON:
+            t0 = patches._mark("a.cache", t0)
         q = hf.apply_rotary_pos_emb(q_raw, cos, sin)
         if isinstance(attention_mask, torch.Tensor):
             # The sliding-window cache returns only its trailing keys, so

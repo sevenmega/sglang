@@ -115,18 +115,19 @@ def _profile(layer, cfg, rotary, idx, mqa="1"):
     patches.SECT.clear()
 
 
-def _ab(layer, cfg, rotary, idx, env, ref="0", new="1"):
-    """Same decode step through both implementations of one attention stage;
+def _ab(layer, cfg, rotary, idx, env, ref="0", new="1", steps=1):
+    """Same decode steps through both implementations of one attention stage;
     the caches are rebuilt from the same prompt, and the native matmul path is
     bit-exact, so any difference is the stage's own rounding."""
-    print(f"layer {idx} A/B {env} {ref}->{new}")
+    print(f"layer {idx} A/B {env} {ref}->{new} ({steps} steps)")
     outs = {}
     for tag in (ref, new):
         os.environ[env] = tag
         os.environ["DSV4_SGL_MQA_ATTN"] = os.environ.get("DSV4_SGL_MQA_ATTN", "1")
         cache = DynamicCache(config=cfg)
         _run(layer, cfg, rotary, cache, PROMPT, 0)
-        outs[tag] = _run(layer, cfg, rotary, cache, 1, PROMPT)
+        for i in range(steps):
+            outs[tag] = _run(layer, cfg, rotary, cache, 1, PROMPT + i)
         torch.tpu.synchronize()
     a = outs[ref].reshape(-1).float()
     b = outs[new].reshape(-1).float()
@@ -147,7 +148,9 @@ def main():
     for idx in args:
         layer = _build_layer(cfg, ck, idx)
         _ab(layer, cfg, rotary, idx, "DSV4_SGL_MQA_ATTN")
-        _ab(layer, cfg, rotary, idx, "DSV4_SGL_MQA_OP")
+        # Multi-step so a forced early hand-back (DSV4_SGL_MQA_OP_MAX) crosses
+        # the flip and exercises the reference-cache rebuild.
+        _ab(layer, cfg, rotary, idx, "DSV4_SGL_MQA_OP", steps=STEPS)
         # 1 = full indexer, 0 = causal bias (the new default).
         _ab(layer, cfg, rotary, idx, "DSV4_SGL_INDEXER_FULL", ref="1", new="0")
         _profile(layer, cfg, rotary, idx, "1")
