@@ -438,6 +438,58 @@ def _restore_ref_cache(cache_layer):
     cache_layer.cumulative_length = n
 
 
+_MQA_IDX = {}
+_MQA_ARANGE = {}
+
+
+def _mqa_slots(n, device):
+    """Window bookkeeping for a request at position `n`, built once.
+
+    Identical for every layer of that request, so it is cached per
+    (position, device) and reused across all 43 layers instead of being rebuilt
+    (with a Python list and four host-to-device copies) per layer.
+    """
+    key = (n, str(device))
+    got = _MQA_IDX.get(key)
+    if got is not None:
+        return got
+    base = _MQA_ARANGE.get(str(device))
+    if base is None:
+        base = torch.arange(_MQA_WIN, dtype=torch.int32, device=device)
+        _MQA_ARANGE[str(device)] = base
+    keep = min(n + 1, _MQA_WIN)
+    indices = torch.full((1, _MQA_WIN), -1, dtype=torch.int32, device=device)
+    # The new token goes to slot `n % win`; the window is the trailing run of
+    # positions ending there, right-aligned as the kernel expects.
+    indices[0, _MQA_WIN - keep :] = (n - keep + 1 + base[:keep]) % _MQA_WIN
+    got = (
+        indices,
+        torch.tensor([n % _MQA_WIN], dtype=torch.int32, device=device),
+        torch.tensor([keep], dtype=torch.int32, device=device),
+        torch.tensor([1], dtype=torch.int32, device=device),
+    )
+    if len(_MQA_IDX) > 64:
+        _MQA_IDX.clear()
+    _MQA_IDX[key] = got
+    return got
+
+
+def _mqa_extra_idx(width, keep, device):
+    """Right-aligned compressed-entry index row, shared by every layer that
+    reads the same pool width."""
+    key = ("x", width, keep, str(device))
+    got = _MQA_IDX.get(key)
+    if got is not None:
+        return got
+    idx = torch.full((1, width), -1, dtype=torch.int32, device=device)
+    idx[0, width - keep :] = torch.arange(keep, dtype=torch.int32, device=device)
+    got = (idx, torch.tensor([keep], dtype=torch.int32, device=device))
+    if len(_MQA_IDX) > 128:
+        _MQA_IDX.clear()
+    _MQA_IDX[key] = got
+    return got
+
+
 def _mqa_decode(module, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv, extra_lens):
     """One launch: q/kv rope, window cache write, sink attention, inverse rope.
 
@@ -458,38 +510,20 @@ def _mqa_decode(module, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv, ext
 
     cache = _win_of(cache_layer, d, kv_raw.dtype, kv_raw.device)
     n = cache_layer._mqa_n
-    # The new token goes to slot `n % win`; the window is the trailing run of
-    # positions that ends there, at most `win` of them.
-    keep = min(n + 1, _MQA_WIN)
-    slots = [(n - keep + 1 + i) % _MQA_WIN for i in range(keep)]
-    indices = torch.full((1, _MQA_WIN), -1, dtype=torch.int32, device=kv_raw.device)
-    indices[0, _MQA_WIN - keep :] = torch.tensor(
-        slots, dtype=torch.int32, device=kv_raw.device
-    )
-    save = torch.tensor([n % _MQA_WIN], dtype=torch.int32, device=kv_raw.device)
+    indices, save, lenses, total = _mqa_slots(n, kv_raw.device)
     cache_layer._mqa_n = n + 1
 
     # Only the first half of the interleaved table is read (one entry per pair).
     cos2 = torch.cat([cos, cos], dim=-1).reshape(-1, cos.shape[-1] * 2).contiguous()
     sin2 = torch.cat([sin, sin], dim=-1).reshape(-1, sin.shape[-1] * 2).contiguous()
-    lenses = torch.tensor([keep], dtype=torch.int32, device=kv_raw.device)
-    total = torch.tensor([1], dtype=torch.int32, device=kv_raw.device)
 
     extra_args = (None, None, None)
     if compressed_kv is not None and compressed_kv.shape[2] > 0 and extra_lens:
         pool = compressed_kv.reshape(-1, d).contiguous()
         width = pool.shape[0]
         keep = min(extra_lens, width)
-        extra_idx = torch.full((1, width), -1, dtype=torch.int32, device=pool.device)
-        # Right-aligned: the kernel reads the trailing `extra_lens` columns.
-        extra_idx[0, width - keep :] = torch.arange(
-            keep, dtype=torch.int32, device=pool.device
-        )
-        extra_args = (
-            extra_idx,
-            torch.tensor([keep], dtype=torch.int32, device=pool.device),
-            pool,
-        )
+        idx, lens = _mqa_extra_idx(width, keep, pool.device)
+        extra_args = (idx, lens, pool)
 
     out = torch.empty(1, heads, d, dtype=kv_raw.dtype, device=kv_raw.device)
     torch.ops.my_ops.mqa_single_attention(
@@ -570,7 +604,7 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
             if self.compressor is not None:
                 comp, _ = self.compressor(
                     hidden_states[r : r + 1], None, position_ids[r : r + 1],
-                    past_key_values[r], self.layer_idx,
+                    past_key_values[r], self.layer_idx, need_bias=False,
                 )
                 if comp is not None and comp.shape[2] > 0:
                     searcher = getattr(self.compressor, "indexer", None)
@@ -592,7 +626,9 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
 
     if self.compressor is not None:
         compressed_kv, block_bias = self.compressor(
-            hidden_states, q_residual, position_ids, past_key_values, self.layer_idx
+            hidden_states, q_residual, position_ids, past_key_values, self.layer_idx,
+            need_bias=not (os.environ.get("DSV4_SGL_MQA_OP", "1") != "0"
+                           and hidden_states.shape[1] == 1),
         )
     else:
         compressed_kv, block_bias = None, None

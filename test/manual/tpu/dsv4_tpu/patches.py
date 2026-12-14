@@ -435,9 +435,16 @@ def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_val
     return index_scores.topk(top_k, dim=-1).indices.long()
 
 
-def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx):
+def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx,
+                            need_bias=True):
     # Copy of the reference with one change: the per-query block bias is built with
     # `where` instead of `scatter_`, which the backend does not implement.
+    #
+    # `need_bias=False` means the caller's fused attention core takes the
+    # compressed entries as a slot pool and ignores the bias; it is only skipped
+    # when `select` is False, which is exactly when that core is in use. Building
+    # it costs a device-to-host read of `position_ids` -- a stream sync -- plus a
+    # host tensor and a copy back, per layer per request.
     batch, seq_len, _ = hidden_states.shape
     cache_layer = past_key_values.layers[layer_idx] if past_key_values is not None else None
     t0 = time.perf_counter() if SECT_ON else 0.0
@@ -510,6 +517,8 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     if compressed_len == 0:
         return compressed_kv, None
     if not select:
+        if not need_bias:
+            return compressed_kv, None
         threshold = (position_ids.detach().long().cpu() + 1) // self.compress_rate
         future = torch.arange(compressed_len) >= threshold.unsqueeze(-1)
         host_bias = torch.zeros(
@@ -529,7 +538,8 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     return compressed_kv, block_bias[..., :compressed_len]
 
 
-def _hca_compressor_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx):
+def _hca_compressor_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx,
+                            need_bias=True):
     # Copy of the reference; only the block bias differs, and only because the
     # reference builds it on device from a host-side `position_ids` threshold.
     batch, seq_len, _ = hidden_states.shape
@@ -565,7 +575,7 @@ def _hca_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     compressed_kv = compressed.unsqueeze(1)
 
     compressed_len = compressed_kv.shape[2]
-    if seq_len == 1 or compressed_len == 0:
+    if seq_len == 1 or compressed_len == 0 or not need_bias:
         return compressed_kv, None
 
     # A query may see entry `w` only when `t > w * compress_rate`, decided from
