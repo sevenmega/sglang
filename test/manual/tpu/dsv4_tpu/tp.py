@@ -725,7 +725,7 @@ def _experts_forward(self, hidden_states, top_k_index, top_k_weights, x_q=None, 
 
 
 def _moe_forward(self, hidden_states, input_ids=None, x_q=None, x_s=None):
-    """Routed (expert-parallel) + shared (column/row parallel), one sum."""
+    """Routed (expert-parallel) + shared, one sum across ranks."""
     batch, seq_len, hidden_dim = hidden_states.shape
     flat = hidden_states.view(-1, hidden_dim)
     if self.is_hash:
@@ -735,13 +735,16 @@ def _moe_forward(self, hidden_states, input_ids=None, x_q=None, x_s=None):
     routed = self.experts(flat, indices, weights, x_q=x_q, x_s=x_s).view(
         batch, seq_len, hidden_dim
     )
-
+    _dbg(f"L{_DBG_LAYER}.routed", routed)
+    # The shared expert stays on the reference path: `fused_moe_mlp_w8a8_ep`,
+    # which folds it into the routed call, only tiles this model's shape at
+    # batch 1 (see unittest/bench_moe_mlp_op.py), so prefill cannot use it.
     sh = self.shared_experts
     gate = F.linear(flat, sh.gate_proj.weight).clamp(max=sh.limit)
     up = F.linear(flat, sh.up_proj.weight).clamp(min=-sh.limit, max=sh.limit)
-    shared = F.linear(sh.act_fn(gate) * up, sh.down_proj.weight).view(batch, seq_len, hidden_dim)
-
-    _dbg(f"L{_DBG_LAYER}.routed", routed)
+    shared = F.linear(sh.act_fn(gate) * up, sh.down_proj.weight).view(
+        batch, seq_len, hidden_dim
+    )
     _dbg(f"L{_DBG_LAYER}.shared", shared)
     out = routed + shared
     out = _sum_all_reduce(out)
