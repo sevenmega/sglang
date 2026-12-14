@@ -336,7 +336,7 @@ def _indexer_scorer_forward(self, q, compressed_kv, hidden_states):
 
 
 def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx,
-                     select=True):
+                     select=True, kv=None, gate=None):
     # Reference forward with the score-masking / top-k tail evaluated on the host.
     # On device `torch.where(mask, full_like(x, -1), x)` returns -8388608 for the
     # sentinel and occasionally drops valid picks, and `topk` over masked scores
@@ -349,8 +349,9 @@ def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_val
     batch, seq_len, _ = hidden_states.shape
     cache_layer = past_key_values.layers[layer_idx] if past_key_values is not None else None
     t0 = time.perf_counter() if SECT_ON else 0.0
-    kv = self.kv_proj(hidden_states)
-    gate = self.gate_proj(hidden_states)
+    if kv is None:
+        kv = self.kv_proj(hidden_states)
+        gate = self.gate_proj(hidden_states)
     if SECT_ON:
         t0 = _mark("i.proj", t0)
 
@@ -436,7 +437,7 @@ def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_val
 
 
 def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx,
-                            need_bias=True):
+                            need_bias=True, kv=None, gate=None, ikv=None, igate=None):
     # Copy of the reference with one change: the per-query block bias is built with
     # `where` instead of `scatter_`, which the backend does not implement.
     #
@@ -448,8 +449,9 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     batch, seq_len, _ = hidden_states.shape
     cache_layer = past_key_values.layers[layer_idx] if past_key_values is not None else None
     t0 = time.perf_counter() if SECT_ON else 0.0
-    kv = self.kv_proj(hidden_states)
-    gate = self.gate_proj(hidden_states)
+    if kv is None:
+        kv = self.kv_proj(hidden_states)
+        gate = self.gate_proj(hidden_states)
     if SECT_ON:
         t0 = _mark("c.proj", t0)
 
@@ -511,7 +513,7 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     if os.environ.get("DSV4_SGL_INDEXER_FULL") == "1":
         select = True
     top_k_indices = self.indexer(hidden_states, q_residual, position_ids, past_key_values, layer_idx,
-                                 select=select)
+                                 select=select, kv=ikv, gate=igate)
     if SECT_ON:
         t0 = _mark("c.idx", t0)
     if compressed_len == 0:
@@ -539,13 +541,14 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
 
 
 def _hca_compressor_forward(self, hidden_states, q_residual, position_ids, past_key_values, layer_idx,
-                            need_bias=True):
+                            need_bias=True, kv=None, gate=None, ikv=None, igate=None):
     # Copy of the reference; only the block bias differs, and only because the
     # reference builds it on device from a host-side `position_ids` threshold.
     batch, seq_len, _ = hidden_states.shape
     cache_layer = past_key_values.layers[layer_idx] if past_key_values is not None else None
-    kv = self.kv_proj(hidden_states)
-    gate = self.gate_proj(hidden_states)
+    if kv is None:
+        kv = self.kv_proj(hidden_states)
+        gate = self.gate_proj(hidden_states)
 
     if cache_layer is None:
         usable = (kv.shape[1] // self.compress_rate) * self.compress_rate

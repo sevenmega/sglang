@@ -599,12 +599,27 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
         # projections around it and everything downstream run once for the
         # whole batch.
         outs = []
+        comp_mod = self.compressor
+        # The compressors are per-request state, but their input projections are
+        # plain matmuls on the batch: run them once for all rows and hand each
+        # row its slice, which turns 4 launches per row into 4 per layer.
+        ckv = cgate = ikv = igate = None
+        if comp_mod is not None:
+            ckv = comp_mod.kv_proj(hidden_states)
+            cgate = comp_mod.gate_proj(hidden_states)
+            if hasattr(comp_mod, "indexer"):
+                ikv = comp_mod.indexer.kv_proj(hidden_states)
+                igate = comp_mod.indexer.gate_proj(hidden_states)
         for r in range(hidden_states.shape[0]):
             comp, extra_lens = None, 0
-            if self.compressor is not None:
-                comp, _ = self.compressor(
+            if comp_mod is not None:
+                comp, _ = comp_mod(
                     hidden_states[r : r + 1], None, position_ids[r : r + 1],
                     past_key_values[r], self.layer_idx, need_bias=False,
+                    kv=None if ckv is None else ckv[r : r + 1],
+                    gate=None if cgate is None else cgate[r : r + 1],
+                    ikv=None if ikv is None else ikv[r : r + 1],
+                    igate=None if igate is None else igate[r : r + 1],
                 )
                 if comp is not None and comp.shape[2] > 0:
                     searcher = getattr(self.compressor, "indexer", None)
