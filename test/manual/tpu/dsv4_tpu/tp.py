@@ -533,6 +533,82 @@ def _mqa_decode(module, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv, ext
     return out.reshape(batch, seq_len, heads, d).transpose(1, 2)
 
 
+def _mqa_decode_batch(module, q_raw, kv_raw, cos, sin, cache_layers, pools):
+    """One fused launch for a whole decode batch.
+
+    Every request keeps its own 128-slot ring, but the op indexes a single
+    cache by absolute slot id, so the batch is gathered into a contiguous pool
+    (row `r` owning slots `r*128..`), the key each request writes is copied back
+    into its ring, and the compressed entries share one pooled region with
+    per-row offsets.
+
+    `input_lengths` takes the row count as *one* entry, not one per request --
+    with per-row indices the rows are otherwise independent. Passing a vector
+    here makes the kernel read the wrong rows.
+    """
+    heads, d = module._tp_heads, module.head_dim
+    b = q_raw.shape[0]
+    dev = kv_raw.device
+    q3 = q_raw.transpose(1, 2).reshape(-1, heads, d).contiguous()
+    kv3 = kv_raw.reshape(-1, d).contiguous()
+
+    base = _MQA_ARANGE.get(str(dev))
+    if base is None:
+        base = torch.arange(_MQA_WIN, dtype=torch.int32, device=dev)
+        _MQA_ARANGE[str(dev)] = base
+    win = torch.empty(b * _MQA_WIN, d, dtype=kv_raw.dtype, device=dev)
+    indices = torch.full((b, _MQA_WIN), -1, dtype=torch.int32, device=dev)
+    save = torch.empty(b, dtype=torch.int32, device=dev)
+    lens = torch.empty(b, dtype=torch.int32, device=dev)
+    rings = []
+    for r in range(b):
+        ring = _win_of(cache_layers[r], d, kv_raw.dtype, dev)
+        win[r * _MQA_WIN : (r + 1) * _MQA_WIN].copy_(ring)
+        n = cache_layers[r]._mqa_n
+        keep = min(n + 1, _MQA_WIN)
+        indices[r, _MQA_WIN - keep :] = (
+            (n - keep + 1 + base[:keep]) % _MQA_WIN + r * _MQA_WIN
+        )
+        slot = n % _MQA_WIN
+        save[r] = r * _MQA_WIN + slot
+        lens[r] = keep
+        rings.append((ring, slot, r * _MQA_WIN + slot))
+        cache_layers[r]._mqa_n = n + 1
+
+    cos2 = torch.cat([cos, cos], dim=-1).reshape(-1, cos.shape[-1] * 2).contiguous()
+    sin2 = torch.cat([sin, sin], dim=-1).reshape(-1, sin.shape[-1] * 2).contiguous()
+    total = torch.tensor([b], dtype=torch.int32, device=dev)
+
+    extra_args = (None, None, None)
+    parts = [p for p in pools if p is not None and p.shape[0]]
+    if parts:
+        pool = torch.cat(parts, dim=0).contiguous()
+        width = pool.shape[0]
+        extra_idx = torch.full((b, width), -1, dtype=torch.int32, device=dev)
+        extra_lens = torch.zeros(b, dtype=torch.int32, device=dev)
+        off = 0
+        for r, p in enumerate(pools):
+            if p is None or p.shape[0] == 0:
+                continue
+            k = p.shape[0]
+            extra_idx[r, width - k :] = torch.arange(
+                off, off + k, dtype=torch.int32, device=dev
+            )
+            extra_lens[r] = k
+            off += k
+        extra_args = (extra_idx, extra_lens, pool)
+
+    out = torch.empty(b, heads, d, dtype=kv_raw.dtype, device=dev)
+    torch.ops.my_ops.mqa_single_attention(
+        out, q3, kv3, cos2, sin2, indices, lens, save, total,
+        module.sinks.float().contiguous(), win, *extra_args, module.scaling,
+    )
+    # The op wrote each request's key into the pooled slot; carry it back.
+    for ring, slot, pooled in rings:
+        ring[slot].copy_(win[pooled])
+    return out.reshape(b, 1, heads, d).transpose(1, 2)
+
+
 def _needs_residual(self, cache_layer, hidden_states):
     """Whether `q_a_proj`'s output is still needed alongside the fused op.
 
@@ -631,15 +707,15 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
         return _attn_tail(self, attn_output, input_shape, heads, hd, t0)
 
     if batched:
-        # One row per request. The fused core indexes a single cache by slot
-        # id and does not mix rows, so each request keeps its own call; the
-        # projections around it and everything downstream run once for the
-        # whole batch.
-        outs = []
+        # One row per request. The compressor is per-request state and keeps
+        # its own call; the projections around it run once for the whole batch.
+        # The fused core can pool the rows (see `_mqa_decode_batch`) but is off
+        # by default -- see the switch below.
+        pools, comps = [], []
         comp_mod = self.compressor
-        # The compressors are per-request state, but their input projections are
-        # plain matmuls on the batch: run them once for all rows and hand each
-        # row its slice, which turns 4 launches per row into 4 per layer.
+        # The compressors' input projections are plain matmuls on the batch:
+        # run them once for all rows and hand each row its slice, which turns
+        # four launches per row into four per layer.
         ckv = cgate = ikv = igate = None
         if comp_mod is not None:
             ckv = comp_mod.kv_proj(hidden_states)
@@ -648,7 +724,7 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
                 ikv = comp_mod.indexer.kv_proj(hidden_states)
                 igate = comp_mod.indexer.gate_proj(hidden_states)
         for r in range(hidden_states.shape[0]):
-            comp, extra_lens = None, 0
+            comp = None
             if comp_mod is not None:
                 comp, _ = comp_mod(
                     hidden_states[r : r + 1], None, position_ids[r : r + 1],
@@ -664,14 +740,29 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
                              or (searcher.index_topk if searcher is not None else 0))
                     if searcher is not None and comp.shape[2] > limit:
                         raise RuntimeError("batched decode past the indexer limit")
-                    extra_lens = comp.shape[2]
-            c = past_key_values[r]
-            outs.append(_mqa_decode(
-                self, q_raw[r : r + 1], kv_raw[r : r + 1],
-                cos[r : r + 1], sin[r : r + 1],
-                c.layers[self.layer_idx], comp, extra_lens,
-            ))
-        attn_output = torch.cat(outs, dim=0)
+            comps.append(comp)
+            pools.append(None if comp is None or comp.shape[2] == 0
+                         else comp.reshape(-1, hd))
+        # Pooling the rows into one call is bit-exact (probe_mqa_rows2.py) but
+        # measured no faster end to end: it trades seven launches per layer for
+        # a 1 MB gather and a scatter of eight keys. Off by default, on with
+        # DSV4_SGL_MQA_POOL=1.
+        if os.environ.get("DSV4_SGL_MQA_POOL", "0") == "0":
+            outs = []
+            for r in range(hidden_states.shape[0]):
+                c_r = comps[r]
+                outs.append(_mqa_decode(
+                    self, q_raw[r : r + 1], kv_raw[r : r + 1],
+                    cos[r : r + 1], sin[r : r + 1],
+                    past_key_values[r].layers[self.layer_idx], c_r,
+                    0 if c_r is None else c_r.shape[2],
+                ))
+            attn_output = torch.cat(outs, dim=0)
+        else:
+            attn_output = _mqa_decode_batch(
+                self, q_raw, kv_raw, cos, sin,
+                [c.layers[self.layer_idx] for c in past_key_values], pools,
+            )
         if patches.SECT_ON:
             t0 = patches._mark("a.eager", t0)
         return _attn_tail(self, attn_output, input_shape, heads, hd, t0)

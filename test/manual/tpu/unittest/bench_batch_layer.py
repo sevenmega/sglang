@@ -119,6 +119,15 @@ def main():
     print(f"  batched vs per-request: cos {cos:.7f}  rel {rel:.2e}  "
           f"maxabs {(a - b).abs().max().item():.2e}", flush=True)
 
+    import os as _os
+    for tag in ("1", "0", "1", "0"):
+        _os.environ["DSV4_SGL_MQA_POOL"] = tag
+        t = _time(lambda: layer(xs, input_ids=ids, position_embeddings=pe,
+                                position_ids=pos, attention_mask=None,
+                                past_key_values=caches_batch), iters=2)
+        print(f"  pooled={tag}: {t:7.2f} ms", flush=True)
+    _os.environ["DSV4_SGL_MQA_POOL"] = "1"
+
     t_ref = _time(lambda: [layer(_decoder_input(cfg, 1, 200 + r),
                                  input_ids=torch.zeros(1, 1, dtype=torch.int64, device=DEV),
                                  position_embeddings=pe, position_ids=pos[:1],
