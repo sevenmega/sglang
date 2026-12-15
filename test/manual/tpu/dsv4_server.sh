@@ -32,5 +32,5 @@ exec python -m sglang.launch_server \
   --max-running-requests 8 \
   --disable-radix-cache \
   --port "$PORT" \
-  --watchdog-timeout 1200 \
+  --watchdog-timeout 7200 \
   "$@"

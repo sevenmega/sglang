@@ -751,12 +751,15 @@ def _attention_forward(self, hidden_states, position_embeddings, position_ids,
             outs = []
             for r in range(hidden_states.shape[0]):
                 c_r = comps[r]
+                t_core = time.perf_counter() if patches.SECT_ON else 0.0
                 outs.append(_mqa_decode(
                     self, q_raw[r : r + 1], kv_raw[r : r + 1],
                     cos[r : r + 1], sin[r : r + 1],
                     past_key_values[r].layers[self.layer_idx], c_r,
                     0 if c_r is None else c_r.shape[2],
                 ))
+                if patches.SECT_ON:
+                    t_core = patches._mark("a.core", t_core)
             attn_output = torch.cat(outs, dim=0)
         else:
             attn_output = _mqa_decode_batch(

@@ -259,6 +259,13 @@ class DeepseekV4ForCausalLM(nn.Module):
             # Split per request on the host: the TPU backend need not support
             # slicing a device tensor, and `_stage` re-uploads each row.
             ids_flat = ids_flat.cpu()
+        # The scheduler's own per-token positions are the only authority on where
+        # a request is. The fused decode keeps its keys in the op's window and
+        # never calls cache.update, so DynamicCache.get_seq_length() stalls at
+        # the prefill length and decodes every token at the same position.
+        if positions is None:
+            raise RuntimeError("forward needs positions to place each token")
+        pos_host = positions.cpu().tolist()
         if mode.is_decode():
             lens = [1] * len(rids)
             fresh = [False] * len(rids)
@@ -283,7 +290,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             if mode.is_decode() and len(rids) > 1:
                 caches = [self._cache_for(rid) for rid in rids]
                 if tp.batch_decode_ok(self._layers, caches):
-                    logits = self._forward_batch(ids_flat, caches, guard)
+                    logits = self._forward_batch(ids_flat, caches, guard, pos_host)
                     self._prune_caches(rids)
                     return LogitsProcessorOutput(next_token_logits=logits)
             if mode.is_extend() and len(rids) > 1 and all(fresh):
@@ -296,7 +303,7 @@ class DeepseekV4ForCausalLM(nn.Module):
                 if tp.batch_prefill_ok(self._layers, lens, caches):
                     for rid, c in zip(rids, caches):
                         self._caches[rid] = c
-                    rows_out = self._forward_extend_batch(rows, caches, guard)
+                    rows_out = self._forward_extend_batch(rows, caches, guard, pos_host)
                     logits = torch.cat([r.unsqueeze(0) for r in rows_out], 0).to(
                         self._device()
                     )
@@ -305,8 +312,9 @@ class DeepseekV4ForCausalLM(nn.Module):
             off = 0
             for rid, n, is_fresh in zip(rids, lens, fresh):
                 row = ids_flat[off : off + n]
+                past_r = int(pos_host[off])
                 off += n
-                logits_rows.append(self._forward_seq(rid, row, is_fresh, guard))
+                logits_rows.append(self._forward_seq(rid, row, is_fresh, guard, past_r))
         self._prune_caches(rids)
         # A one-request batch is the common case and needs no copy. For several,
         # concatenate on the host: the TPU op set this stack validates does not
@@ -325,7 +333,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             self._caches[rid] = cache
         return cache
 
-    def _forward_batch(self, ids_flat, caches, guard):
+    def _forward_batch(self, ids_flat, caches, guard, pos_host):
         """One pass for the whole decode batch, one row per request.
 
         Every request keeps its own cache; the layers take the list and each
@@ -335,7 +343,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         """
         b = len(caches)
         ids = patches._stage(ids_flat.view(b, 1), self._device())
-        past = torch.tensor([c.get_seq_length() for c in caches], dtype=torch.long)
+        past = torch.tensor(pos_host[:b], dtype=torch.long)
         pos = patches._stage(past.unsqueeze(1), self._device())
         hs = self._embed(ids)
         hs = hs.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
@@ -343,7 +351,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         logits = self._head(self._norm(self._hc_head(hs)))
         return logits[:, -1].float()
 
-    def _forward_extend_batch(self, rows, caches, guard):
+    def _forward_extend_batch(self, rows, caches, guard, pos_host):
         """One pass for several fresh prefills, packed end to end.
 
         Attention runs per request segment (each needs its own cache and mask);
@@ -353,10 +361,13 @@ class DeepseekV4ForCausalLM(nn.Module):
         """
         lens = [r.numel() for r in rows]
         ids = patches._stage(torch.cat(rows).view(1, -1), self._device())
-        past = torch.tensor([c.get_seq_length() for c in caches], dtype=torch.long)
-        pos = torch.cat([torch.arange(n) + p for n, p in zip(lens, past)])
+        offs, off = [], 0
+        for n in lens:
+            offs.append(int(pos_host[off]))
+            off += n
+        pos = torch.cat([torch.arange(n) + p for n, p in zip(lens, offs)])
         pos_dev = patches._stage(pos.view(1, -1), self._device())
-        masks = [self._make_mask(n, int(p))[1] for n, p in zip(lens, past)]
+        masks = [self._make_mask(n, p)[1] for n, p in zip(lens, offs)]
         segs, off = [], 0
         for n in lens:
             segs.append((off, off + n))
@@ -368,14 +379,14 @@ class DeepseekV4ForCausalLM(nn.Module):
         logits = self._head(self._norm(self._hc_head(hs)))
         return [logits[0, e - 1].float() for _s, e in segs]
 
-    def _forward_seq(self, rid, row, fresh, guard):
-        """Run one request's `row` new tokens; returns its last-position logits."""
+    def _forward_seq(self, rid, row, fresh, guard, past):
+        """Run one request's `row` new tokens at position `past`; returns its
+        last-position logits."""
         ids = patches._stage(row.view(1, -1), self._device())
         cache = self._cache_for(rid)
         if fresh:
             cache = DynamicCache(config=self.config)
             self._caches[rid] = cache
-        past = cache.get_seq_length()
         hs = self._embed(ids)
         hs = hs.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         pos, mask = self._make_mask(ids.shape[1], past)

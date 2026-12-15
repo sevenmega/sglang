@@ -138,6 +138,16 @@ def main():
                                   past_key_values=caches_batch), iters=2)
     print(f"  {BATCH} requests: per-request {t_ref:7.3f} ms   batched {t_batch:7.3f} ms"
           f"   speedup {t_ref / t_batch:4.2f}x", flush=True)
+
+    if patches.SECT:
+        patches.SECT.clear()
+        for _ in range(3):
+            layer(xs, input_ids=ids, position_embeddings=pe, position_ids=pos,
+                  attention_mask=None, past_key_values=caches_batch)
+            torch.tpu.synchronize()
+        print("  sections ms/step: " + " ".join(
+            f"{k} {v / 3 * 1000:.1f}" for k, v in sorted(patches.SECT.items())), flush=True)
+        patches.SECT.clear()
     return 0 if cos > 0.99 else 1
 
 
