@@ -55,6 +55,63 @@ def release():
     _KEEPALIVE.clear()
 
 
+# A decode step feeds one token, so a compressor window closes on one step in
+# `compress_rate` (4 for CSA, 128 for HCA) and the rest have nothing to
+# compute. Holding the pending projections as a list of the caller's slices
+# keeps those steps free of device work; the list is folded back into one
+# tensor when the window closes, and every `_PENDING_MAX` tokens to bound the
+# number of tensors a partly-filled buffer pins.
+_PENDING_MAX = 8
+
+
+def _comp_hold():
+    """Whether decode holds pending window tokens instead of concatenating."""
+    return os.environ.get("DSV4_SGL_COMP_HOLD", "1") != "0"
+
+
+def _flush_pending(cache_layer):
+    """Fold pending decode slices into tensors before a prefill touches them."""
+    for field in ("buffer_kv", "buffer_gate"):
+        bufs = getattr(cache_layer, field)
+        for name, held in bufs.items():
+            if isinstance(held, list):
+                bufs[name] = torch.cat(held, dim=1) if held else None
+
+
+def _hold_decode_token(cache_layer, name, kv, gate, rate):
+    """Hold one token's `(kv, gate)`; True while its window is still open.
+
+    Returns False on the token that completes a window, with the buffer left
+    cleared and the window handed back by `_take_window`.
+    """
+    held_kv = cache_layer.buffer_kv[name]
+    held_gate = cache_layer.buffer_gate[name]
+    if not isinstance(held_kv, list):
+        # `store_compression_weights` leaves a zero-width view behind rather
+        # than None when a whole window was consumed, so treat that as empty.
+        held_kv = [] if held_kv is None or held_kv.shape[1] == 0 else [held_kv]
+        held_gate = [] if held_gate is None or held_gate.shape[1] == 0 else [held_gate]
+    held_kv.append(kv)
+    held_gate.append(gate)
+    # Count rows, not tensors: a compacted list is one entry for several tokens.
+    if sum(t.shape[1] for t in held_kv) >= rate:
+        cache_layer.buffer_kv[name] = torch.cat(held_kv, dim=1)
+        cache_layer.buffer_gate[name] = torch.cat(held_gate, dim=1)
+        return False
+    if len(held_kv) > _PENDING_MAX:
+        held_kv, held_gate = [torch.cat(held_kv, dim=1)], [torch.cat(held_gate, dim=1)]
+    cache_layer.buffer_kv[name], cache_layer.buffer_gate[name] = held_kv, held_gate
+    return True
+
+
+def _take_window(cache_layer, name):
+    """Pop the completed window, leaving the empty view `store_compression_weights` would."""
+    chunk_kv, chunk_gate = cache_layer.buffer_kv[name], cache_layer.buffer_gate[name]
+    cache_layer.buffer_kv[name] = chunk_kv[:, chunk_kv.shape[1] :]
+    cache_layer.buffer_gate[name] = chunk_gate[:, chunk_gate.shape[1] :]
+    return chunk_kv, chunk_gate
+
+
 def _fix_softmax(original):
     """Normalize over the requested axis; the backend always uses the last one.
 
@@ -358,7 +415,17 @@ def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_val
     if cache_layer is None:
         usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
         chunk_kv, chunk_gate, first_window_position = kv[:, :usable], gate[:, :usable], 0
+    elif (seq_len == 1 and not select and _comp_hold()
+          and cache_layer.compressed_kv["indexer"] is not None):
+        # Same held-token decode path as the compressor: nothing reads the
+        # indexer's running list back on a step that emits no entry.
+        quiet = _hold_decode_token(cache_layer, "indexer", kv, gate, self.compress_rate)
+        if quiet:
+            return None
+        chunk_kv, chunk_gate = _take_window(cache_layer, "indexer")
+        first_window_position = cache_layer.entry_count["indexer"] * self.compress_rate
     else:
+        _flush_pending(cache_layer)
         chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
             "indexer", kv, gate
         )
@@ -458,57 +525,74 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     if cache_layer is None:
         usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
         chunk_kv, chunk_gate, first_window_position = kv[:, :usable], gate[:, :usable], 0
+        quiet = False
+    elif seq_len == 1 and _comp_hold() and cache_layer.compressed_kv["compressor"] is not None:
+        # Decode: hold the token instead of concatenating it into the buffer,
+        # and answer a step that closes no window with the running list.
+        quiet = _hold_decode_token(cache_layer, "compressor", kv, gate, self.compress_rate)
+        if quiet:
+            running = cache_layer.compressed_kv["compressor"]
+            chunk_kv = chunk_gate = None
+        else:
+            chunk_kv, chunk_gate = _take_window(cache_layer, "compressor")
+            first_window_position = cache_layer.entry_count["compressor"] * self.compress_rate
     else:
+        _flush_pending(cache_layer)
         chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
             "compressor", kv, gate
         )
+        quiet = False
     if SECT_ON:
         t0 = _mark("c.win", t0)
 
-    if chunk_kv.shape[1] > 0:
-        n_windows = chunk_kv.shape[1] // self.compress_rate
-        ratio = self.compress_rate
-        chunk_kv = chunk_kv.view(batch, n_windows, ratio, -1)
-        chunk_gate = chunk_gate.view(batch, n_windows, ratio, -1) + self.position_bias
-
-        new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, self.head_dim))
-        new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, self.head_dim), float("-inf"))
-        new_kv[:, :, ratio:] = chunk_kv[..., self.head_dim :]
-        new_gate[:, :, ratio:] = chunk_gate[..., self.head_dim :]
-        if n_windows > 1:
-            new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, : self.head_dim]
-            new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, : self.head_dim]
-        if cache_layer is not None:
-            prior_kv, prior_gate = cache_layer.update_overlap_state(
-                "compressor", chunk_kv, chunk_gate, self.head_dim
-            )
-            if prior_kv is not None:
-                new_kv[:, 0, :ratio] = prior_kv.to(new_kv.dtype)
-                new_gate[:, 0, :ratio] = prior_gate.to(new_gate.dtype)
-
-        compressed = self.kv_norm(
-            (new_kv * new_gate.softmax(dim=2, dtype=torch.float32).to(new_kv.dtype)).sum(dim=2)
-        )
-        positions = torch.arange(n_windows, device=compressed.device)
-        positions = positions * self.compress_rate + first_window_position
-        positions = positions.unsqueeze(0).expand(batch, -1)
-        cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
-        compressed = hf.apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+    if quiet:
+        # The running list on the cache layer is already the answer -- no empty
+        # window, no zero-width concatenation, no state update.
+        compressed_kv = running.unsqueeze(1)
+        compressed_len = compressed_kv.shape[2]
     else:
-        compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
+        if chunk_kv.shape[1] > 0:
+            n_windows = chunk_kv.shape[1] // self.compress_rate
+            ratio = self.compress_rate
+            chunk_kv = chunk_kv.view(batch, n_windows, ratio, -1)
+            chunk_gate = chunk_gate.view(batch, n_windows, ratio, -1) + self.position_bias
 
-    if cache_layer is not None:
-        compressed = cache_layer.update_compressor_states("compressor", compressed)
-    compressed_kv = compressed.unsqueeze(1)
+            new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, self.head_dim))
+            new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, self.head_dim), float("-inf"))
+            new_kv[:, :, ratio:] = chunk_kv[..., self.head_dim :]
+            new_gate[:, :, ratio:] = chunk_gate[..., self.head_dim :]
+            if n_windows > 1:
+                new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, : self.head_dim]
+                new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, : self.head_dim]
+            if cache_layer is not None:
+                prior_kv, prior_gate = cache_layer.update_overlap_state(
+                    "compressor", chunk_kv, chunk_gate, self.head_dim
+                )
+                if prior_kv is not None:
+                    new_kv[:, 0, :ratio] = prior_kv.to(new_kv.dtype)
+                    new_gate[:, 0, :ratio] = prior_gate.to(new_gate.dtype)
 
-    compressed_len = compressed_kv.shape[2]
+            compressed = self.kv_norm(
+                (new_kv * new_gate.softmax(dim=2, dtype=torch.float32).to(new_kv.dtype)).sum(dim=2)
+            )
+            positions = torch.arange(n_windows, device=compressed.device)
+            positions = positions * self.compress_rate + first_window_position
+            positions = positions.unsqueeze(0).expand(batch, -1)
+            cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
+            compressed = hf.apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+        else:
+            compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
+
+        if cache_layer is not None:
+            compressed = cache_layer.update_compressor_states("compressor", compressed)
+        compressed_kv = compressed.unsqueeze(1)
+        compressed_len = compressed_kv.shape[2]
+
     if SECT_ON:
         t0 = _mark("c.win2", t0)
     # `topk` over fewer entries than `index_topk` returns all of them, so the
     # selection cannot drop a causally visible entry and the bias is just the
-    # causal mask over compressed entries (4 tokens each). The indexer still
-    # has to run its compression half: it owns separate buffers, and skipping a
-    # step leaves its windows out of phase with the compressor's.
+    # causal mask over compressed entries (4 tokens each).
     select = compressed_len > self.indexer.index_topk
     if os.environ.get("DSV4_SGL_INDEXER_FULL") == "1":
         select = True
@@ -519,7 +603,9 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     if compressed_len == 0:
         return compressed_kv, None
     if not select:
-        if not need_bias:
+        if not need_bias or seq_len == 1:
+            # At one token every cached entry is complete, hence causal, so the
+            # block bias is all zeros and the caller's null mask says the same.
             return compressed_kv, None
         threshold = (position_ids.detach().long().cpu() + 1) // self.compress_rate
         future = torch.arange(compressed_len) >= threshold.unsqueeze(-1)
@@ -553,7 +639,15 @@ def _hca_compressor_forward(self, hidden_states, q_residual, position_ids, past_
     if cache_layer is None:
         usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
         chunk_kv, chunk_gate, first_window_position = kv[:, :usable], gate[:, :usable], 0
+    elif seq_len == 1 and _comp_hold() and cache_layer.compressed_kv["compressor"] is not None:
+        # A held decode token: no window closes (return the running list) on all
+        # but one step in `compress_rate`, and no bias is needed either way.
+        if _hold_decode_token(cache_layer, "compressor", kv, gate, self.compress_rate):
+            return cache_layer.compressed_kv["compressor"].unsqueeze(1), None
+        chunk_kv, chunk_gate = _take_window(cache_layer, "compressor")
+        first_window_position = cache_layer.entry_count["compressor"] * self.compress_rate
     else:
+        _flush_pending(cache_layer)
         chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
             "compressor", kv, gate
         )

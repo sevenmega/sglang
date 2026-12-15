@@ -1013,13 +1013,18 @@ def _moe_forward(self, hidden_states, input_ids=None, x_q=None, x_s=None):
     """Routed (expert-parallel) + shared, one sum across ranks."""
     batch, seq_len, hidden_dim = hidden_states.shape
     flat = hidden_states.view(-1, hidden_dim)
+    t0 = time.perf_counter() if patches.SECT_ON else 0.0
     if self.is_hash:
         _, weights, indices = self.gate(hidden_states, input_ids)
     else:
         _, weights, indices = self.gate(hidden_states)
+    if patches.SECT_ON:
+        t0 = patches._mark("m.gate", t0)
     routed = self.experts(flat, indices, weights, x_q=x_q, x_s=x_s).view(
         batch, seq_len, hidden_dim
     )
+    if patches.SECT_ON:
+        t0 = patches._mark("m.exp", t0)
     _dbg(f"L{_DBG_LAYER}.routed", routed)
     # The shared expert stays on the reference path: `fused_moe_mlp_w8a8_ep`,
     # which folds it into the routed call, only tiles this model's shape at
@@ -1030,9 +1035,13 @@ def _moe_forward(self, hidden_states, input_ids=None, x_q=None, x_s=None):
     shared = F.linear(sh.act_fn(gate) * up, sh.down_proj.weight).view(
         batch, seq_len, hidden_dim
     )
+    if patches.SECT_ON:
+        t0 = patches._mark("m.shared", t0)
     _dbg(f"L{_DBG_LAYER}.shared", shared)
     out = routed + shared
     out = _sum_all_reduce(out)
+    if patches.SECT_ON:
+        t0 = patches._mark("m.sum", t0)
     _dbg(f"L{_DBG_LAYER}.moe_summed", out)
     return out
 
