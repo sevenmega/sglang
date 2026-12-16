@@ -112,6 +112,91 @@ def _take_window(cache_layer, name):
     return chunk_kv, chunk_gate
 
 
+# Fused window build on the device: one op does the softmax-gated slot sum,
+# RMSNorm, interleaved RoPE and overlap-state update for the CSA compressor
+# and the indexer. `DSV4_SGL_WIN_OP=0` restores the per-op torch build;
+# anything the op does not cover (CPU tensors, other rates/widths, a rotary
+# without the 32-wide compress table) falls back to it.
+_WIN_ROPE_TABLES = {}
+
+
+def _win_rope_tables(rotary_emb, layer_type, rows, device):
+    """cos/sin rows [rows, 64] bf16 laid out [c0..c31, c0..c31] for the op."""
+    ck = getattr(rotary_emb, "_dsv4_win_key", None)
+    if ck is None or ck[0] != layer_type:
+        inv_buf = getattr(rotary_emb, f"{layer_type}_inv_freq", None)
+        if inv_buf is None or inv_buf.numel() != 32:
+            return None
+        scaling = float(getattr(rotary_emb, f"{layer_type}_attention_scaling", 1.0))
+        inv = inv_buf.detach().float().cpu()
+        key = (str(device), layer_type, inv.numpy().tobytes(), scaling)
+        rotary_emb._dsv4_win_key = (layer_type, key)
+    else:
+        key = ck[1]
+    ent = _WIN_ROPE_TABLES.get(key)
+    if ent is not None and ent[0].shape[0] >= rows:
+        return ent
+    cap = 64
+    while cap < rows:
+        cap *= 2
+    pos = torch.arange(cap, dtype=torch.float32)
+    freqs = (inv[None, :, None] * pos[None, None, :]).transpose(1, 2)
+    cos = (freqs.cos() * scaling).to(torch.bfloat16)
+    sin = (freqs.sin() * scaling).to(torch.bfloat16)
+    cos_tab = _stage(torch.cat([cos, cos], dim=-1).squeeze(0).contiguous(), device)
+    sin_tab = _stage(torch.cat([sin, sin], dim=-1).squeeze(0).contiguous(), device)
+    ent = (cos_tab, sin_tab)
+    _WIN_ROPE_TABLES[key] = ent
+    return ent
+
+
+def _win_build_tpu(module, cache_layer, name, chunk_kv, chunk_gate, first_window_position):
+    """Fused window build for one CSA compressor/indexer call, or None to fall back.
+
+    Returns the compressed entries [B, n_windows, D] and updates the cache's
+    overlap state with the same entries the reference build would store.
+    """
+    if os.environ.get("DSV4_SGL_WIN_OP", "1") == "0":
+        return None
+    if chunk_kv.device.type not in ("tpu", "privateuseone"):
+        return None
+    head_dim = module.head_dim
+    rate = module.compress_rate
+    if (rate != 4 or head_dim not in (512, 128)
+            or chunk_kv.dtype != torch.bfloat16 or chunk_kv.shape[2] != 2 * head_dim):
+        return None
+    op = getattr(torch.ops.my_ops, "dsv4_win_build", None)
+    if op is None:
+        return None
+    bias = module.position_bias
+    if bias.shape != (rate, 2 * head_dim) or bias.dtype != torch.bfloat16:
+        return None
+    gamma = module.kv_norm.weight
+    if gamma.dtype != torch.bfloat16 or gamma.numel() != head_dim:
+        return None
+    n_windows = chunk_kv.shape[1] // rate
+    rows = int(first_window_position) + n_windows * rate + 1
+    tables = _win_rope_tables(module.rotary_emb, module.rope_layer_type, rows, chunk_kv.device)
+    if tables is None:
+        return None
+    prior_kv = prior_gate = None
+    overlap = getattr(cache_layer, "overlap_kv", None) if cache_layer is not None else None
+    if overlap is not None:
+        prior_kv, prior_gate = overlap[name], cache_layer.overlap_gate[name]
+        if prior_kv is not None:
+            prior_kv, prior_gate = prior_kv.contiguous(), prior_gate.contiguous()
+    cos_tab, sin_tab = tables
+    out, ov_kv, ov_gate = op(
+        chunk_kv.contiguous(), chunk_gate.contiguous(), bias,
+        prior_kv, prior_gate, gamma, cos_tab, sin_tab,
+        int(first_window_position), float(module.kv_norm.variance_epsilon),
+    )
+    if overlap is not None:
+        overlap[name] = ov_kv
+        cache_layer.overlap_gate[name] = ov_gate
+    return out
+
+
 def _fix_softmax(original):
     """Normalize over the requested axis; the backend always uses the last one.
 
@@ -433,6 +518,11 @@ def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_val
         t0 = _mark("i.win", t0)
 
     if chunk_kv.shape[1] > 0:
+        compressed = _win_build_tpu(self, cache_layer, "indexer", chunk_kv, chunk_gate,
+                                    first_window_position)
+    else:
+        compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
+    if chunk_kv.shape[1] > 0 and compressed is None:
         n_windows = chunk_kv.shape[1] // self.compress_rate
         ratio = self.compress_rate
         chunk_kv = chunk_kv.view(batch, n_windows, ratio, -1)
@@ -461,8 +551,6 @@ def _indexer_forward(self, hidden_states, q_residual, position_ids, past_key_val
         positions = positions.unsqueeze(0).expand(batch, -1)
         cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
         compressed = hf.apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
-    else:
-        compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
 
     compressed_kv = (
         compressed if cache_layer is None else cache_layer.update_compressor_states("indexer", compressed)
@@ -551,37 +639,42 @@ def _csa_compressor_forward(self, hidden_states, q_residual, position_ids, past_
         compressed_kv = running.unsqueeze(1)
         compressed_len = compressed_kv.shape[2]
     else:
+        compressed = None
         if chunk_kv.shape[1] > 0:
-            n_windows = chunk_kv.shape[1] // self.compress_rate
-            ratio = self.compress_rate
-            chunk_kv = chunk_kv.view(batch, n_windows, ratio, -1)
-            chunk_gate = chunk_gate.view(batch, n_windows, ratio, -1) + self.position_bias
+            compressed = _win_build_tpu(self, cache_layer, "compressor", chunk_kv, chunk_gate,
+                                        first_window_position)
+        if compressed is None:
+            if chunk_kv.shape[1] > 0:
+                n_windows = chunk_kv.shape[1] // self.compress_rate
+                ratio = self.compress_rate
+                chunk_kv = chunk_kv.view(batch, n_windows, ratio, -1)
+                chunk_gate = chunk_gate.view(batch, n_windows, ratio, -1) + self.position_bias
 
-            new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, self.head_dim))
-            new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, self.head_dim), float("-inf"))
-            new_kv[:, :, ratio:] = chunk_kv[..., self.head_dim :]
-            new_gate[:, :, ratio:] = chunk_gate[..., self.head_dim :]
-            if n_windows > 1:
-                new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, : self.head_dim]
-                new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, : self.head_dim]
-            if cache_layer is not None:
-                prior_kv, prior_gate = cache_layer.update_overlap_state(
-                    "compressor", chunk_kv, chunk_gate, self.head_dim
+                new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, self.head_dim))
+                new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, self.head_dim), float("-inf"))
+                new_kv[:, :, ratio:] = chunk_kv[..., self.head_dim :]
+                new_gate[:, :, ratio:] = chunk_gate[..., self.head_dim :]
+                if n_windows > 1:
+                    new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, : self.head_dim]
+                    new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, : self.head_dim]
+                if cache_layer is not None:
+                    prior_kv, prior_gate = cache_layer.update_overlap_state(
+                        "compressor", chunk_kv, chunk_gate, self.head_dim
+                    )
+                    if prior_kv is not None:
+                        new_kv[:, 0, :ratio] = prior_kv.to(new_kv.dtype)
+                        new_gate[:, 0, :ratio] = prior_gate.to(new_gate.dtype)
+
+                compressed = self.kv_norm(
+                    (new_kv * new_gate.softmax(dim=2, dtype=torch.float32).to(new_kv.dtype)).sum(dim=2)
                 )
-                if prior_kv is not None:
-                    new_kv[:, 0, :ratio] = prior_kv.to(new_kv.dtype)
-                    new_gate[:, 0, :ratio] = prior_gate.to(new_gate.dtype)
-
-            compressed = self.kv_norm(
-                (new_kv * new_gate.softmax(dim=2, dtype=torch.float32).to(new_kv.dtype)).sum(dim=2)
-            )
-            positions = torch.arange(n_windows, device=compressed.device)
-            positions = positions * self.compress_rate + first_window_position
-            positions = positions.unsqueeze(0).expand(batch, -1)
-            cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
-            compressed = hf.apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
-        else:
-            compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
+                positions = torch.arange(n_windows, device=compressed.device)
+                positions = positions * self.compress_rate + first_window_position
+                positions = positions.unsqueeze(0).expand(batch, -1)
+                cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
+                compressed = hf.apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+            else:
+                compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
 
         if cache_layer is not None:
             compressed = cache_layer.update_compressor_states("compressor", compressed)
