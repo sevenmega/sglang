@@ -8,6 +8,7 @@ step over a second, and they are the only way to attribute the wait to a phase.
     USE_PPL=1 LOCAL_WORLD_SIZE=8 torchrun --nproc_per_node 8 --nnodes 1 \
         unittest/tp8_step_profile.py [steps]
 """
+import os
 import sys
 import time
 
@@ -56,6 +57,9 @@ def main():
 
     past = len(ids)
     for step in range(STEPS):
+        # Second half runs the fused router op, the first the per-op torch
+        # router, so the step delta is the op's end-to-end value.
+        os.environ["DSV4_SGL_ROUTER_OP"] = "1" if step >= STEPS // 2 else "0"
         patches.SECT.clear()
         t_step = _t()
         with retain.Guard():

@@ -265,6 +265,34 @@ def _mix_streams(comb, hidden_states):
     return (ct * hidden_states.unsqueeze(-3)).sum(-2)
 
 
+def _mix_post(post, comb, branch_output, hidden_states):
+    """`post[j]*x[h] + sum_c comb[c][j]*hidden[c][h]` in one launch, or None.
+
+    That is `my_ops.mhc_post`'s contract exactly. The op accumulates in fp32
+    where the broadcast chain (`post * x + _mix_streams`) multiplies and sums in
+    bf16, so results can differ by a few bf16 ulps. `DSV4_SGL_MIX_OP=0`
+    restores the broadcast chain; hc_mult other than 4 and CPU tensors fall
+    back on their own.
+    """
+    if os.environ.get("DSV4_SGL_MIX_OP", "1") == "0":
+        return None
+    if hidden_states.device.type not in ("tpu", "privateuseone"):
+        return None
+    hc = hidden_states.shape[-2]
+    if hc != 4:
+        return None
+    op = getattr(torch.ops.my_ops, "mhc_post", None)
+    if op is None:
+        return None
+    batch, seq, _, hidden = hidden_states.shape
+    n = batch * seq
+    out = torch.empty((n, hc, hidden), dtype=hidden_states.dtype,
+                      device=hidden_states.device)
+    op(out, branch_output.reshape(n, hidden), hidden_states.reshape(n, hc, hidden),
+       post.reshape(n, hc).float(), comb.reshape(n, hc, hc).float())
+    return out.view(batch, seq, hc, hidden)
+
+
 # Buffers for `mhc_pre_with_norm`, keyed by (n, hidden): one set per shape the
 # model sees (n=1 for decode, n=tokens for prefill). The op writes every output
 # in place, so the caller must consume them before the next block runs - which
@@ -378,9 +406,12 @@ def _decoder_forward(self, hidden_states, input_ids=None, **kwargs):
     attn_output, _ = self.self_attn(layer, **kwargs)
     if SECT_ON:
         t0 = _mark("attn", t0)
-    hidden_states = post.to(dtype).unsqueeze(-1) * attn_output.unsqueeze(-2) + _mix_streams(
-        comb, hidden_states
-    )
+    mixed = _mix_post(post, comb, attn_output, hidden_states)
+    if mixed is None:
+        mixed = post.to(dtype).unsqueeze(-1) * attn_output.unsqueeze(-2) + _mix_streams(
+            comb, hidden_states
+        )
+    hidden_states = mixed
     if SECT_ON:
         t0 = _mark("mix_attn", t0)
     if fused:
@@ -398,9 +429,11 @@ def _decoder_forward(self, hidden_states, input_ids=None, **kwargs):
     mlp_output = self.mlp(layer, input_ids=input_ids, x_q=layer_q, x_s=layer_s)
     if SECT_ON:
         t0 = _mark("mlp", t0)
-    out = post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + _mix_streams(
-        comb, hidden_states
-    )
+    out = _mix_post(post, comb, mlp_output, hidden_states)
+    if out is None:
+        out = post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + _mix_streams(
+            comb, hidden_states
+        )
     if SECT_ON:
         _mark("mix_mlp", t0)
     return out
@@ -785,12 +818,71 @@ def _sqrt_softplus(x):
     return torch.sqrt(sp).to(x.dtype)
 
 
+_ROUTER_ZERO_BIAS = {}
+
+
+def _router_op(gate, logits, input_ids):
+    """Two fused launches around torch.topk, or None to take the torch path.
+
+    `dsv4_router_act` computes the bf16 sqrt-softplus scores and the bias-added
+    selection scores with the same fp32 math and bf16 rounding as
+    `_sqrt_softplus`; `dsv4_router_weights` gathers by the picked ids,
+    normalizes per row and folds in `routed_scaling_factor`. Selection stays
+    with `torch.topk`: the existing `route_tokens_to_experts_forward` op's
+    in-kernel topk picked the wrong experts for this model (ranks 7/11/16
+    instead of 3/4/5 on layer 12), so it is not used here.
+
+    `DSV4_SGL_ROUTER_OP=0` restores the torch chain; other activations, CPU
+    tensors and expert counts above the 16-bit gather index fall back on
+    their own.
+    """
+    if os.environ.get("DSV4_SGL_ROUTER_OP", "1") == "0":
+        return None
+    if gate.score_fn.__class__.__name__ != "SqrtSoftplusActivation":
+        return None
+    if logits.device.type not in ("tpu", "privateuseone"):
+        return None
+    experts = gate.num_experts
+    if experts > 65535:
+        return None
+    act_op = getattr(torch.ops.my_ops, "dsv4_router_act", None)
+    wts_op = getattr(torch.ops.my_ops, "dsv4_router_weights", None)
+    if act_op is None or wts_op is None:
+        return None
+    n = logits.shape[0]
+    k = gate.top_k
+    x = logits.reshape(1, n, 1, experts).contiguous()
+    is_hash = isinstance(gate, hf.DeepseekV4HashRouter)
+    if is_hash:
+        key = (experts, str(logits.device))
+        bias = _ROUTER_ZERO_BIAS.get(key)
+        if bias is None:
+            bias = torch.zeros(1, 1, 1, experts, dtype=torch.bfloat16,
+                               device=logits.device)
+            _ROUTER_ZERO_BIAS[key] = bias
+    else:
+        bias = gate.e_score_correction_bias.reshape(1, 1, 1, experts).contiguous()
+    scores, sel = act_op(x, bias)
+    if is_hash:
+        indices = gate.tid2eid[input_ids.reshape(-1)].long()
+    else:
+        indices = torch.topk(sel.reshape(n, experts), k, dim=-1,
+                             sorted=False).indices
+    idx = indices.reshape(1, n, 1, k).to(torch.int32).contiguous()
+    weights = wts_op(scores, idx, float(gate.routed_scaling_factor))
+    return indices, weights.reshape(n, k)
+
+
 def _router_forward(self, hidden_states, input_ids=None):
     # Copy of the TopK/ Hash router with the softplus replaced. `topk` returns
     # descending values on device (sort order differs from CPU), which is fine:
     # indices and weights are gathered consistently.
     flat = hidden_states.reshape(-1, self.hidden_dim)
     logits = F.linear(flat, self.weight)
+    fused = _router_op(self, logits, input_ids)
+    if fused is not None:
+        indices, weights = fused
+        return logits, weights, indices
     scores = _sqrt_softplus(logits) if self.score_fn.__class__.__name__ == "SqrtSoftplusActivation" else self.score_fn(logits)
     if isinstance(self, hf.DeepseekV4HashRouter):
         indices = self.tid2eid[input_ids.reshape(-1)].long()
