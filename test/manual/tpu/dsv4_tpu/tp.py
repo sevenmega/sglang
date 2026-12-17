@@ -46,6 +46,10 @@ _FUSED_MOE = os.environ.get("DSV4_SGL_FUSED_MOE", "1") == "1"
 # checkpoint's fp8 weights run as w8a16, replacing q_a + norm + q_b + norm +
 # kv_proj + norm (six launches per layer).
 _FUSED_QKV = os.environ.get("DSV4_SGL_FUSED_QKV", "1") == "1"
+# Shared expert through `my_ops.mlp_w8a8` on the checkpoint's fp8 weights
+# (gate/up/down fused, fp8 activation and intermediate) instead of three bf16
+# linears. Read per call (`DSV4_SGL_SHARED_OP=0` restores the bf16 path), like
+# the router switch.
 QUANT_BLOCK = 128
 
 
@@ -191,6 +195,7 @@ def load_layer(ck, layer, idx, cfg, rank, world):
     _assign_slice(ck, sh.gate_proj.weight, f"{p}.ffn.shared_experts.w1.weight", 0, shard, inter)
     _assign_slice(ck, sh.up_proj.weight, f"{p}.ffn.shared_experts.w3.weight", 0, shard, inter)
     _assign_slice(ck, sh.down_proj.weight, f"{p}.ffn.shared_experts.w2.weight", 1, shard, inter)
+    _load_shared_fp8(ck, sh, f"{p}.ffn.shared_experts", rank, world)
 
     exp = mlp.experts
     n_all = exp.gate_up_proj.shape[0]
@@ -207,6 +212,32 @@ def load_layer(ck, layer, idx, cfg, rank, world):
         w3 = ck.weight(f"{p}.ffn.experts.{e}.w3.weight")
         exp.gate_up_proj.data[e] = torch.cat([w1, w3], dim=0)
         exp.down_proj.data[e] = ck.weight(f"{p}.ffn.experts.{e}.w2.weight")
+
+
+def _load_shared_fp8(ck, sh, key, rank, world):
+    """This rank's fp8 shared-expert slices, for `my_ops.mlp_w8a8`.
+
+    Checkpoint `[N, K]` weights transpose to the op's `[K, N]` layout, with the
+    intermediate dim sharded across ranks (gate/up columns, down rows).
+    """
+    def pair(name):
+        w = ck.raw(f"{key}.{name}.weight")
+        s = ck.raw(f"{key}.{name}.scale")
+        return w.T.contiguous(), s.T.contiguous().float()
+
+    w1, s1 = pair("w1")
+    w3, s3 = pair("w3")
+    w2, s2 = pair("w2")
+    inter = w1.shape[1] // world
+    lo, hi = rank * inter, (rank + 1) * inter
+    slo, shi = lo // QUANT_BLOCK, hi // QUANT_BLOCK
+    sh.register_buffer("_fp8_gate_w", w1[:, lo:hi].contiguous(), persistent=False)
+    sh.register_buffer("_fp8_up_w", w3[:, lo:hi].contiguous(), persistent=False)
+    sh.register_buffer("_fp8_down_w", w2[lo:hi, :].contiguous(), persistent=False)
+    sh.register_buffer("_fp8_gate_s", s1[:, slo:shi].contiguous(), persistent=False)
+    sh.register_buffer("_fp8_up_s", s3[:, slo:shi].contiguous(), persistent=False)
+    sh.register_buffer("_fp8_down_s", s2[slo:shi, :].contiguous(), persistent=False)
+    sh._fp8_shared = True
 
 
 def _load_experts_fp8(ck, exp, base, per, key):
@@ -266,6 +297,7 @@ def shard_layer(layer, cfg, rank, world):
     a.o_a_proj.weight.data = _rows(a.o_a_proj.weight.data, rank * cfg.o_lora_rank, cfg.o_lora_rank).contiguous()
     a.o_b_proj.weight.data = _cols(a.o_b_proj.weight.data, rank * cfg.o_lora_rank, cfg.o_lora_rank).contiguous()
     a.sinks.data = a.sinks.data.narrow(0, rank * heads, heads).contiguous()
+    a._tp_sinks_f32 = None
     # `hf.eager_attention_forward` reads these off the module.
     a.num_key_value_groups = heads
     a._tp_heads = heads
@@ -490,6 +522,37 @@ def _mqa_extra_idx(width, keep, device):
     return got
 
 
+_ROPE_PAIRS = {}
+
+
+def _decode_rope_tables(cos, sin):
+    """Interleaved [2*d] tables for `mqa_single_attention`, built once per pair.
+
+    `position_embeddings` computes one `(cos, sin)` pair per rope type per
+    forward and reuses it across layers; the entry holds the source tensors so
+    their addresses cannot be recycled while cached, which keeps the key sound.
+    """
+    key = (id(cos), id(sin))
+    got = _ROPE_PAIRS.get(key)
+    if got is not None:
+        return got[2], got[3]
+    cos2 = torch.cat([cos, cos], dim=-1).reshape(-1, cos.shape[-1] * 2).contiguous()
+    sin2 = torch.cat([sin, sin], dim=-1).reshape(-1, sin.shape[-1] * 2).contiguous()
+    if len(_ROPE_PAIRS) >= 8:
+        _ROPE_PAIRS.clear()
+    _ROPE_PAIRS[key] = (cos, sin, cos2, sin2)
+    return cos2, sin2
+
+
+def _sinks_f32(module):
+    """`module.sinks` as a contiguous fp32 tensor, converted once."""
+    got = module._tp_sinks_f32
+    if got is None or got.device != module.sinks.device:
+        got = module.sinks.detach().float().contiguous()
+        module._tp_sinks_f32 = got
+    return got
+
+
 def _mqa_decode(module, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv, extra_lens):
     """One launch: q/kv rope, window cache write, sink attention, inverse rope.
 
@@ -505,21 +568,31 @@ def _mqa_decode(module, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv, ext
     heads, d = module._tp_heads, module.head_dim
     batch, seq_len = q_raw.shape[0], q_raw.shape[2]
     assert batch == 1 and seq_len == 1, "mqa_single_attention path is decode-only"
-    q3 = q_raw.transpose(1, 2).reshape(-1, heads, d).contiguous()
-    kv3 = kv_raw.reshape(-1, d).contiguous()
+    # The host wrapper reads T = q.size(0), H = q.size(1); the leading singleton
+    # row must stay in the shape.
+    q3 = q_raw.reshape(1, heads, d)
+    if not q3.is_contiguous():
+        q3 = q3.contiguous()
+    kv3 = kv_raw.reshape(1, d)
+    if not kv3.is_contiguous():
+        kv3 = kv3.contiguous()
 
     cache = _win_of(cache_layer, d, kv_raw.dtype, kv_raw.device)
     n = cache_layer._mqa_n
     indices, save, lenses, total = _mqa_slots(n, kv_raw.device)
     cache_layer._mqa_n = n + 1
 
-    # Only the first half of the interleaved table is read (one entry per pair).
-    cos2 = torch.cat([cos, cos], dim=-1).reshape(-1, cos.shape[-1] * 2).contiguous()
-    sin2 = torch.cat([sin, sin], dim=-1).reshape(-1, sin.shape[-1] * 2).contiguous()
+    if os.environ.get("DSV4_SGL_ROPE_CACHE", "1") != "0":
+        cos2, sin2 = _decode_rope_tables(cos, sin)
+    else:
+        cos2 = torch.cat([cos, cos], dim=-1).reshape(-1, cos.shape[-1] * 2).contiguous()
+        sin2 = torch.cat([sin, sin], dim=-1).reshape(-1, sin.shape[-1] * 2).contiguous()
 
     extra_args = (None, None, None)
     if compressed_kv is not None and compressed_kv.shape[2] > 0 and extra_lens:
-        pool = compressed_kv.reshape(-1, d).contiguous()
+        pool = compressed_kv.reshape(-1, d)
+        if not pool.is_contiguous():
+            pool = pool.contiguous()
         width = pool.shape[0]
         keep = min(extra_lens, width)
         idx, lens = _mqa_extra_idx(width, keep, pool.device)
@@ -528,7 +601,7 @@ def _mqa_decode(module, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv, ext
     out = torch.empty(1, heads, d, dtype=kv_raw.dtype, device=kv_raw.device)
     torch.ops.my_ops.mqa_single_attention(
         out, q3, kv3, cos2, sin2, indices, lenses, save, total,
-        module.sinks.float().contiguous(), cache, *extra_args, module.scaling,
+        _sinks_f32(module), cache, *extra_args, module.scaling,
     )
     return out.reshape(batch, seq_len, heads, d).transpose(1, 2)
 
@@ -601,12 +674,136 @@ def _mqa_decode_batch(module, q_raw, kv_raw, cos, sin, cache_layers, pools):
     out = torch.empty(b, heads, d, dtype=kv_raw.dtype, device=dev)
     torch.ops.my_ops.mqa_single_attention(
         out, q3, kv3, cos2, sin2, indices, lens, save, total,
-        module.sinks.float().contiguous(), win, *extra_args, module.scaling,
+        _sinks_f32(module), win, *extra_args, module.scaling,
     )
     # The op wrote each request's key into the pooled slot; carry it back.
     for ring, slot, pooled in rings:
         ring[slot].copy_(win[pooled])
     return out.reshape(b, 1, heads, d).transpose(1, 2)
+
+
+# The fused prefill op (my_ops.dsv4_mqa_prefill) writes its own flat slot
+# cache, so a prefill through it must keep that cache as request state next to
+# the decode ring. Blocks are 64 slots; each request owns a contiguous span
+# starting at a multiple of 64. The same span is reused by every layer -- the
+# per-layer KV is identical (one shared head), so only one flat cache per
+# request is needed for all 43 layers at once.
+_PREFILL_PAGE = 64
+
+
+def _prefill_cache_of(cache_layer, seqlen, device):
+    """The request's flat slot cache for the fused prefill op, grown as needed."""
+    slots = ((seqlen + _PREFILL_PAGE - 1) // _PREFILL_PAGE) * _PREFILL_PAGE
+    got = getattr(cache_layer, "_pf_cache", None)
+    if got is None or got.shape[0] < slots:
+        got = torch.zeros(slots, 512, dtype=torch.bfloat16, device=device)
+        cache_layer._pf_cache = got
+    return got
+
+
+def _prefill_rope_tables(cos, sin):
+    """fp32 tiled tables [T, 64] = [c0..c31, c0..c31] as the kernel reads them.
+
+    The kernel loads the leading 32 elements of each row and applies them to
+    the 32 interleaved rope pairs (GPT-J ABI, same as the decode core).
+    """
+    t = cos.shape[0]
+    return (
+        torch.cat([cos, cos], dim=-1).reshape(t, -1).float().contiguous(),
+        torch.cat([sin, sin], dim=-1).reshape(t, -1).float().contiguous(),
+    )
+
+
+def _prefill_fresh(cache_layer):
+    """Whether this layer's cache is empty (a fused prefill may run).
+
+    The sliding layers track `cumulative_length`; the compressed layers only
+    grow `keys` through `update`, so read the shape.
+    """
+    if getattr(cache_layer, "cumulative_length", None):
+        return False
+    keys = getattr(cache_layer, "keys", None)
+    return keys is None or keys.numel() == 0
+
+
+def _seed_mqa_win_from_flat(cache_layer, flat, total):
+    """Seed the decode ring from the flat cache the prefill op just wrote.
+
+    Same placement as `_seed_mqa_win` (slot `p % sliding_window` holds
+    position `p`), but the roped keys come straight from the op's cache
+    instead of a second rope pass over the whole prompt.
+    """
+    win = _win_of(cache_layer, flat.shape[1], flat.dtype, flat.device)
+    take = min(total, _MQA_WIN)
+    tail = flat[total - take : total]
+    start = (total - take) % _MQA_WIN
+    first = min(take, _MQA_WIN - start)
+    win[start : start + first].copy_(tail[:first])
+    if take > first:
+        win[: take - first].copy_(tail[first:])
+    cache_layer._mqa_n = total
+
+
+def _mqa_prefill(module, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv):
+    """One fused launch for a single request's whole fresh prefill, or None.
+
+    q_raw [1, H, L, D] and kv_raw [1, 1, L, D] are the pre-rope projections;
+    `compressed_kv` [1, 1, T, D] (or None) is the compressor's tier for this
+    chunk. The op ropes q and kv, scatters the roped keys into a flat cache,
+    attends over the causal 128-band + compressed tier + sink, and un-ropes
+    the output -- the rope/cache/mask/core/inverse-rope chain of
+    `_classic_attention` in one call.
+
+    The band reads keys for positions [pos-127, pos] at
+    `slot = block*64 + pos%64`; with a contiguous per-request span the block
+    table is the identity and `save_slots` is the token's own slot. The flat
+    cache is scratch shared by every layer (each call scatters all the keys
+    it reads), so one tensor per request suffices.
+    """
+    heads, d = module._tp_heads, module.head_dim
+    seq_len = q_raw.shape[2]
+    dev = kv_raw.device
+    if module.sliding_window != _MQA_WIN or not _prefill_fresh(cache_layer):
+        return None
+    q3 = q_raw.transpose(1, 2).reshape(seq_len, heads, d).float().contiguous()
+    kv3 = kv_raw.reshape(seq_len, d).contiguous()
+    cos_t, sin_t = _prefill_rope_tables(cos[0], sin[0])
+
+    flat = _prefill_cache_of(cache_layer, seq_len, dev)
+    pages = torch.arange(flat.shape[0] // _PREFILL_PAGE, dtype=torch.int32,
+                         device=dev).unsqueeze(0)
+    save = torch.arange(seq_len, dtype=torch.int32, device=dev)
+    il = torch.tensor([seq_len], dtype=torch.int32, device=dev)
+    cl = torch.zeros(1, dtype=torch.int32, device=dev)
+
+    extra_args = (None, None, None)
+    if compressed_kv is not None and compressed_kv.shape[2] > 0:
+        # Causal visibility of entry `w` is `w < (pos+1)//rate` -- the same
+        # rule the reference's block bias encodes when no indexer selection
+        # ran. Rows past the cutoff get -1, masked in the kernel's softmax.
+        # The row is built on the host: the ints are tiny and `where` on
+        # device rejects the broadcast operands (contiguity assert).
+        rate = module.compressor.compress_rate
+        pool = compressed_kv.reshape(-1, d).contiguous()
+        width = pool.shape[0]
+        pos = torch.arange(seq_len)
+        thr = ((pos + 1) // rate).unsqueeze(1)
+        ids = torch.arange(width).view(1, -1)
+        eidx_host = torch.where(
+            ids.expand(seq_len, width) < thr, ids.expand(seq_len, width),
+            torch.full((seq_len, width), -1, dtype=torch.int32),
+        )
+        extra_idx = patches._stage(eidx_host.contiguous(), dev)
+        extra_lens = patches._stage((eidx_host >= 0).sum(1).to(torch.int32).contiguous(), dev)
+        extra_args = (extra_idx, extra_lens, pool)
+
+    out, _, _ = torch.ops.my_ops.dsv4_mqa_prefill(
+        q3, kv3, cos_t, sin_t, il, cl, save, pages, flat,
+        _sinks_f32(module), *extra_args,
+        _MQA_WIN, 0 if extra_args[0] is None else width, module.scaling,
+    )
+    _seed_mqa_win_from_flat(cache_layer, flat, seq_len)
+    return out.view(1, seq_len, heads, d).transpose(1, 2)
 
 
 def _needs_residual(self, cache_layer, hidden_states):
@@ -867,6 +1064,31 @@ def _classic_attention(self, q_raw, kv_raw, cos, sin, cache, mask, compressed_kv
     projections around it and the layers after it run on all rows at once.
     """
     cache_layer = cache.layers[self.layer_idx] if cache is not None else None
+    # The fused op takes the compressed tier as a flat per-row index list, so
+    # it can only express the plain causal cutoff (`w < (pos+1)//rate`) that
+    # the block bias carries when the CSA indexer made no selection. HCA has
+    # no indexer, so its bias is always that cutoff.
+    searcher = (getattr(self.compressor, "indexer", None)
+                if self.compressor is not None else None)
+    causal_only = (searcher is None
+                   or compressed_kv is None
+                   or compressed_kv.shape[2] <= searcher.index_topk)
+    if (cache is not None and q_raw.shape[0] == 1 and q_raw.shape[2] > 1
+            and cache_layer is not None and _prefill_fresh(cache_layer)
+            and causal_only
+            and os.environ.get("DSV4_SGL_MQA_PREFILL", "1") != "0"):
+        # Fresh single-request prefill: the fused op does rope, cache write,
+        # band + compressed + sink attention and the inverse rope in one call,
+        # writing its own flat cache. The CSA indexer's actual top-k selection
+        # (long prompts) is not expressible in the flat index row, so that
+        # case falls back to the chain below.
+        fused = _mqa_prefill(self, q_raw, kv_raw, cos, sin, cache_layer, compressed_kv)
+        if fused is not None:
+            # The ring is seeded from the op's own cache inside the caller,
+            # so no second rope pass over the prompt is needed here.
+            if patches.SECT_ON:
+                patches._mark("a.eager", time.perf_counter())
+            return fused
     if cache_layer is not None and q_raw.shape[2] == 1:
         _restore_ref_cache(cache_layer)
     kv = hf.apply_rotary_pos_emb(kv_raw, cos, sin)
@@ -1009,6 +1231,20 @@ def _experts_forward(self, hidden_states, top_k_index, top_k_weights, x_q=None, 
     return final
 
 
+def _shared_forward_fp8(sh, flat, x_q, x_s):
+    """Shared expert in one `mlp_w8a8` launch, against this rank's fp8 slice."""
+    if x_q is None:
+        x_q, x_s = torch.ops.my_ops.fp8_quant(flat, -1, QUANT_BLOCK, None, None)
+    out = torch.empty(flat.shape, dtype=torch.bfloat16, device=flat.device)
+    torch.ops.my_ops.mlp_w8a8(
+        out, x_q, x_s,
+        sh._fp8_gate_w, sh._fp8_up_w, sh._fp8_down_w,
+        sh._fp8_gate_s, sh._fp8_up_s, sh._fp8_down_s,
+        QUANT_BLOCK, sh.limit,
+    )
+    return out
+
+
 def _moe_forward(self, hidden_states, input_ids=None, x_q=None, x_s=None):
     """Routed (expert-parallel) + shared, one sum across ranks."""
     batch, seq_len, hidden_dim = hidden_states.shape
@@ -1026,15 +1262,18 @@ def _moe_forward(self, hidden_states, input_ids=None, x_q=None, x_s=None):
     if patches.SECT_ON:
         t0 = patches._mark("m.exp", t0)
     _dbg(f"L{_DBG_LAYER}.routed", routed)
-    # The shared expert stays on the reference path: `fused_moe_mlp_w8a8_ep`,
-    # which folds it into the routed call, only tiles this model's shape at
-    # batch 1 (see unittest/bench_moe_mlp_op.py), so prefill cannot use it.
     sh = self.shared_experts
-    gate = F.linear(flat, sh.gate_proj.weight).clamp(max=sh.limit)
-    up = F.linear(flat, sh.up_proj.weight).clamp(min=-sh.limit, max=sh.limit)
-    shared = F.linear(sh.act_fn(gate) * up, sh.down_proj.weight).view(
-        batch, seq_len, hidden_dim
-    )
+    if os.environ.get("DSV4_SGL_SHARED_OP", "1") != "0" and getattr(sh, "_fp8_shared", False):
+        shared = _shared_forward_fp8(sh, flat, x_q, x_s).view(
+            batch, seq_len, hidden_dim
+        )
+    else:
+        # `DSV4_SGL_SHARED_OP=0`, or a layer loaded without fp8 slices.
+        gate = F.linear(flat, sh.gate_proj.weight).clamp(max=sh.limit)
+        up = F.linear(flat, sh.up_proj.weight).clamp(min=-sh.limit, max=sh.limit)
+        shared = F.linear(sh.act_fn(gate) * up, sh.down_proj.weight).view(
+            batch, seq_len, hidden_dim
+        )
     if patches.SECT_ON:
         t0 = patches._mark("m.shared", t0)
     _dbg(f"L{_DBG_LAYER}.shared", shared)
