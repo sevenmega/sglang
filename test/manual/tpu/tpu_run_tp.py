@@ -32,7 +32,17 @@ def main():
     ap.add_argument("--mem-fraction-static", type=float, default=0.6)
     ap.add_argument("--overlap", action="store_true",
                     help="keep the overlap scheduler (default: disabled for TPU)")
+    # DeepSeek-V4 routes experts per rank; the in-tree port keeps the routed
+    # experts expert-parallel, so ep_size defaults to tp_size for it.
+    ap.add_argument("--ep-size", type=int, default=None)
+    ap.add_argument("--context-length", type=int, default=2048)
+    ap.add_argument("--disable-radix-cache", action="store_true")
+    ap.add_argument("--watchdog-timeout", type=float, default=1800)
     args = ap.parse_args()
+    if args.ep_size is None:
+        args.ep_size = args.tp_size if "DeepSeek-V4" in os.path.basename(
+            args.model_path.rstrip("/")
+        ) else 1
 
     if args.tp_size > 1:
         # tpudnnSetupC2CTopology() reads the rank table from LOCAL_WORLD_SIZE,
@@ -44,13 +54,16 @@ def main():
     engine = sgl.Engine(
         model_path=args.model_path,
         tp_size=args.tp_size,
+        ep_size=args.ep_size,
         mem_fraction_static=args.mem_fraction_static,
         max_running_requests=1,
-        context_length=2048,
+        context_length=args.context_length,
         base_gpu_id=args.device_id,
+        disable_radix_cache=args.disable_radix_cache,
         # The overlap scheduler runs the forward on a second stream; torch_tpu
         # has no event/stream interplay with SCCL, so keep it single-threaded.
         disable_overlap_schedule=not args.overlap,
+        watchdog_timeout=args.watchdog_timeout,
         log_level="info",
     )
     for trial in range(2):

@@ -177,12 +177,30 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             out_pool = self.token_to_kv_pool.get_extra_key_buffer_tpu(layer_id)
         norm_w = compressor.norm.weight
         norm_eps = compressor.norm.variance_epsilon
-        # ape layout: checkpoints store [ratio, coff * head_dim] with the
-        # overlapping (Ca) bias in the first half and the current (Cb) bias in
-        # the second; the post-load hotfix rearranges it to per-slot rows
-        # [coff * ratio, head_dim] that read as one bias vector per slot.
-        ape = compressor.ape.to(dev)
-        bias_slots = ape.view(-1, head_dim)  # [coff * ratio, head_dim]
+        # APE: checkpoints store [ratio, coff * head_dim]. Upstream the
+        # "hotfix" rearranges it (split the head_dim halves, stack 2*ratio
+        # rows) and the kernel reads [coff * ratio, head_dim] slots. Here the
+        # raw layout is consumed directly: Ca slots come from the first
+        # head_dim half, Cb slots from the second.
+        ape = compressor.ape.detach().to(dev).float()
+        af = ape.view(ratio, -1)
+        converted = getattr(compressor, "ape_converted", False)
+        if overlap:
+            if converted:
+                # hotfix layout: [2*ratio, head_dim] viewed row-major
+                b2 = ape.view(-1, head_dim)
+                bias_ca = b2[:ratio]
+                bias_cb = b2[ratio : 2 * ratio]
+            else:
+                bias_ca = af[:, :head_dim]  # [ratio, head_dim]
+                bias_cb = af[:, head_dim : 2 * head_dim]
+        else:
+            bias_ca = None
+            bias_cb = (
+                ape.view(-1, head_dim)[:ratio]
+                if converted
+                else af[:, :head_dim]
+            )
 
         for seg in segments:
             rows = seg["rows"]
@@ -245,23 +263,23 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 new_gate = cgate.new_full((n_windows, 2 * ratio, head_dim), float("-inf"))
                 # Current window's Cb series goes to the second half.
                 new_kv[:, ratio:] = ckv[..., head_dim:]
-                new_gate[:, ratio:] = cgate[..., head_dim:] + bias_slots[ratio : 2 * ratio]
+                new_gate[:, ratio:] = cgate[..., head_dim:] + bias_cb.unsqueeze(0)
                 # Previous window's Ca series goes to the first half.
                 if n_windows > 1:
                     new_kv[:, 1:, :ratio] = ckv[:-1, :, :head_dim]
-                    new_gate[:, 1:, :ratio] = cgate[:-1, :, :head_dim] + bias_slots[:ratio]
+                    new_gate[:, 1:, :ratio] = cgate[:-1, :, :head_dim] + bias_ca.unsqueeze(0)
                 if st["prior_kv"] is not None:
                     new_kv[0, :ratio] = st["prior_kv"].to(new_kv.dtype)
                     new_gate[0, :ratio] = st["prior_gate"].to(new_gate.dtype)
                 st["prior_kv"] = ckv[-1, :, :head_dim].clone()
-                st["prior_gate"] = (cgate[-1, :, :head_dim] + bias_slots[:ratio]).clone()
+                st["prior_gate"] = (cgate[-1, :, :head_dim] + bias_ca).clone()
                 # softmax over the 2*ratio slots per head dim
                 g = torch.softmax(new_gate, dim=1)
                 compressed = (new_kv * g).sum(dim=1)
             else:
                 ckv = chunk_kv.view(n_windows, ratio, head_dim)
                 cgate = chunk_gate.view(n_windows, ratio, head_dim)
-                cgate = cgate + bias_slots[:ratio]
+                cgate = cgate + bias_cb.unsqueeze(0)
                 g = torch.softmax(cgate, dim=1)
                 compressed = (ckv * g).sum(dim=1)
             compressed = tpu_ops.rms_norm(compressed, norm_w, norm_eps)
