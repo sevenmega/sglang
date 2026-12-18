@@ -38,7 +38,21 @@ def main():
     ap.add_argument("--context-length", type=int, default=2048)
     ap.add_argument("--disable-radix-cache", action="store_true")
     ap.add_argument("--watchdog-timeout", type=float, default=1800)
+    ap.add_argument(
+        "--loader-extra-config",
+        default=None,
+        help="JSON dict passed as --model-loader-extra-config; defaults to a "
+        "single-threaded loader for Large checkpoints (every TP rank walks "
+        "the whole checkpoint, and N ranks x (threads+1) shards of host RAM "
+        "overflows the host).",
+    )
     args = ap.parse_args()
+    if args.loader_extra_config is None:
+        import json
+
+        extra = json.dumps({"enable_multithread_load": False})
+    else:
+        extra = args.loader_extra_config
     if args.ep_size is None:
         args.ep_size = args.tp_size if "DeepSeek-V4" in os.path.basename(
             args.model_path.rstrip("/")
@@ -64,6 +78,7 @@ def main():
         # has no event/stream interplay with SCCL, so keep it single-threaded.
         disable_overlap_schedule=not args.overlap,
         watchdog_timeout=args.watchdog_timeout,
+        model_loader_extra_config=extra,
         log_level="info",
     )
     for trial in range(2):
