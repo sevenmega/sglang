@@ -219,11 +219,23 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 continue
             chunk_kv = kv_main[pad : pad + usable]
             chunk_gate = gate_main[pad : pad + usable]
-            rest_kv = kv_main[pad + usable :]
-            rest_gate = gate_main[pad + usable :]
-            st["buf_kv"] = rest_kv if rest_kv.shape[0] else None
-            st["buf_gate"] = rest_gate if rest_gate.shape[0] else None
-            st["buf_start"] = buf_start + pad + usable
+            # Keep any mid-window prefix plus the leftover tail buffered for
+            # the next call (pad is 0 for request-local buffers starting at a
+            # ratio boundary, which is the normal case).
+            if pad > 0:
+                rest_kv = torch.cat([kv_main[:pad], kv_main[pad + usable :]], dim=0)
+                rest_gate = torch.cat(
+                    [gate_main[:pad], gate_main[pad + usable :]], dim=0
+                )
+                st["buf_kv"] = rest_kv
+                st["buf_gate"] = rest_gate
+                st["buf_start"] = buf_start
+            else:
+                rest_kv = kv_main[pad + usable :]
+                rest_gate = gate_main[pad + usable :]
+                st["buf_kv"] = rest_kv if rest_kv.shape[0] else None
+                st["buf_gate"] = rest_gate if rest_gate.shape[0] else None
+                st["buf_start"] = buf_start + pad + usable
             n_windows = usable // ratio
             window_start = buf_start + pad
             if overlap:

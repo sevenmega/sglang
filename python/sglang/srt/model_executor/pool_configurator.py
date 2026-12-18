@@ -64,10 +64,16 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils.common import ceil_align, ceil_div
-from sglang.srt.utils.device import is_float4_e2m1fn_x2, is_hip, is_npu
+from sglang.srt.utils.device import (
+    is_float4_e2m1fn_x2,
+    is_hip,
+    is_npu,
+    is_tpu,
+)
 
 _is_hip = is_hip()
 _is_npu = is_npu()
+_is_tpu = is_tpu()
 
 
 def spec_decode_alloc_len_per_request(
@@ -1268,7 +1274,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self._unified_row_bytes = dsv4_unified_row_bytes(
             self.qk_nope_head_dim, self.qk_rope_head_dim, self._unified_fp8
         )
-        if self._unified:
+        if _is_tpu:
+            # The TPU pool stores plain bf16 rows for KV and indexer keys.
+            self.kv_bytes = self.attn_head_dim * 2
+        elif self._unified:
             # Unified_kv stores the whole latent: one bf16 row, or fp8 nope + bf16 rope.
             self.kv_bytes = self._unified_row_bytes
         elif get_exec().kernel.dsv4_attn_backend == "trtllm":
@@ -1278,9 +1287,13 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             self.kv_bytes = self.qk_nope_head_dim + self.qk_rope_head_dim * 2 + 8
         # HIP takes the FP4-accurate byte count here. The NVIDIA FP4 path
         # keeps the FP8 estimate.
-        self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
-            self.indexer_head_dim,
-            _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
+        self.indexer_bytes_per_token = (
+            self.indexer_head_dim * 2
+            if _is_tpu
+            else get_dsv4_indexer_bytes_per_token(
+                self.indexer_head_dim,
+                _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
+            )
         )
         self.context_len = kvc.model_config.context_len
         # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.
@@ -1562,7 +1575,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
-        if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
+        if (
+            self._unified
+            or _is_npu
+            or _is_tpu
+            or get_exec().kernel.dsv4_attn_backend == "trtllm"
+        ):
             return self.kv_bytes
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             resolve_compressed_kv_layout,
@@ -1618,7 +1636,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
         """Reserved main/indexer pages beyond the token-scaled low-ratio bytes."""
-        if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
+        if (
+            self._unified
+            or _is_npu
+            or _is_tpu
+            or get_exec().kernel.dsv4_attn_backend == "trtllm"
+        ):
             return 0
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DSV41_INDEX_PAGE_SIZE,
