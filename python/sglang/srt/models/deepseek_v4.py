@@ -1241,7 +1241,8 @@ class MqaAttentionBase(nn.Module):
         )
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
-        if self.attn_tp_size == 1:
+        if self.attn_tp_size == 1 or _is_tpu:
+            # TPU attention runs per local head; no padded-head kernel shape.
             return self.n_local_heads
 
         if get_platform().is_sm120:

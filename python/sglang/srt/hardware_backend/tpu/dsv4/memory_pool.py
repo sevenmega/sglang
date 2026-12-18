@@ -72,9 +72,11 @@ class TpuSingleKVPool(DeepSeekV4SingleKVPool):
 
     def create_buffer(self, *, num_pages: int):
         self.kv_cache_total_dim = self.get_bytes_per_token()
+        # The allocator may reserve slot 0 as a dummy; compressed pools are
+        # indexed by full_loc // ratio which stays below size + global_page_size.
         rows = self.size + self.global_page_size + self.page_size
         self.bytes_per_page_padded = self.page_size * self.kv_cache_total_dim * 2
-        return torch.zeros(
+        return torch.empty(
             rows, self.kv_cache_total_dim, dtype=torch.bfloat16, device=self.device
         )
 
@@ -133,7 +135,7 @@ class TpuIndexerPool(DeepSeekV4IndexerPool):
         rows = self.size + self.global_page_size + self.page_size
         self.index_k_with_scale_buffer = None
         self.index_k_bf16_buffer = [
-            torch.zeros(rows, self.index_head_dim, dtype=torch.bfloat16, device=self.device)
+            torch.empty(rows, self.index_head_dim, dtype=torch.bfloat16, device=self.device)
             for _ in range(self.layer_num)
         ]
 
@@ -160,7 +162,7 @@ class TpuCompressStatePool(CompressStatePool):
         self.enable_custom_mem_pool = False
         self.custom_mem_pool = None
         self.kv_score_buffer = KVAndScore(
-            torch.zeros((self._size, self.last_dim), dtype=dtype, device=device)
+            torch.empty((self._size, self.last_dim), dtype=dtype, device=device)
         )
 
 

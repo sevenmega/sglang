@@ -219,6 +219,8 @@ def _moe_experts_torch(x, topk_ids, topk_weights, w13, w2, s13, s2, swiglu_limit
     n_local = w13.shape[0]
     top_k = topk_ids.shape[1]
     out = torch.zeros_like(x)
+    # Note: with moe_tp_size > 1 and ep_size == 1, w13/w2 hold the local
+    # intermediate shard and every expert is local; the caller all-reduces.
     # Routing table to host (tiny: [T, k]); the device has no nonzero-loop that
     # is cheap, and each expert's rows are gathered on device.
     idx_host = topk_ids.detach().to("cpu", dtype=torch.int64).tolist()
