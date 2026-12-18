@@ -5597,6 +5597,13 @@ class DeepseekV4ForCausalLM(
             futures = []
             weight_names = []
             for name, loaded_weight in weights:
+                if _is_tpu and loaded_weight.device.type == "cpu":
+                    # Copying a device tensor straight out of a mmapped
+                    # safetensors shard pins the shard pages in anonymous host
+                    # memory for the rest of the load (measured: 8 MB kept per
+                    # 8 MB expert tensor, ~35 GB per rank); a clone lets the
+                    # staging copy be released after the H2D copy.
+                    loaded_weight = loaded_weight.clone()
                 if (
                     (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a)
                     and name.endswith(".wo_a.weight")
@@ -5609,7 +5616,12 @@ class DeepseekV4ForCausalLM(
                         "a supported fp8-quantized wo_a."
                     )
                 try:
-                    use_async_loading = should_async_load(loaded_weight)
+                    # TPU copies must run one at a time: the future queue holds
+                    # every checkpoint tensor alive and the device has a single
+                    # copy engine (four ranks x 63k queued futures OOMed the host).
+                    use_async_loading = (
+                        False if _is_tpu else should_async_load(loaded_weight)
+                    )
 
                     name = self.remap_weight_name_to_dpsk_hf_format(
                         name,
