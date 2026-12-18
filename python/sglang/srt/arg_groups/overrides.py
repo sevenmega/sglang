@@ -1083,7 +1083,8 @@ def _deepseek_v4_kv_cache_dtype(view: Any) -> dict:
     if kv_cache_dtype == "auto":
         kv_cache_dtype = "fp8_e4m3"
         logger.warning(f"Setting KV cache dtype to {kv_cache_dtype} for {model_arch}.")
-    if view.device == "npu":
+    if view.device == "npu" or view.device == "tpu":
+        # The NPU/TPU pools store bf16 rows; TPU has no fp8 storage.
         kv_cache_dtype = "bfloat16"
     assert kv_cache_dtype in [
         "fp8_e4m3",

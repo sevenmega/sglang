@@ -66,6 +66,12 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
         page_size = 128
         overrides["prefill_attention_backend"] = "dsv4"
         overrides["decode_attention_backend"] = "dsv4"
+    elif cfg.device == "tpu":
+        # The TPU platform hook defaults all three backends to "tpu"; V4's
+        # sparse/compressed attention must stay on "dsv4" (the registry routes
+        # it to the TPU V4 backend).
+        overrides["prefill_attention_backend"] = "dsv4"
+        overrides["decode_attention_backend"] = "dsv4"
     overrides["page_size"] = page_size
     logger.info(
         f"Use dsv4 attention backend for {model_arch}, setting page_size to {page_size}."

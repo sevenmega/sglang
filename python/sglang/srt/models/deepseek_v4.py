@@ -227,6 +227,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
+    is_tpu,
     log_info_on_rank0,
 )
 from sglang.srt.utils.custom_op import register_custom_op
@@ -426,6 +427,7 @@ def _tbo_collective_sizes(
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
+_is_tpu = is_tpu()
 
 
 if _use_aiter:
@@ -693,7 +695,12 @@ def hc_head_torch(
     shape, dtype = x.size(), x.dtype
     x = x.flatten(-2).float()
     rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
-    mixes = F.linear(x, hc_fn) * rsqrt
+    if _is_tpu:
+        # fp32 matmul returns NaN on TPU; the operands are bf16 values upcast
+        # above, so the bf16 linear is the same product to rounding.
+        mixes = F.linear(x.bfloat16(), hc_fn.bfloat16()).float() * rsqrt
+    else:
+        mixes = F.linear(x, hc_fn) * rsqrt
     pre = torch.sigmoid(mixes * hc_scale + hc_base) + hc_eps
     y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=-2)
     return y.to(dtype)
@@ -3497,7 +3504,13 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             rsqrt = torch.rsqrt(
                 x_flat.square().mean(-1, keepdim=True) + self.rms_norm_eps
             )
-            mixes = (F.linear(x_flat, hc_fn) * rsqrt).unsqueeze(1)
+            if _is_tpu:
+                # fp32 matmul returns NaN on TPU; cast back to bf16.
+                mixes = (
+                    F.linear(x_flat.bfloat16(), hc_fn.bfloat16()).float() * rsqrt
+                ).unsqueeze(1)
+            else:
+                mixes = (F.linear(x_flat, hc_fn) * rsqrt).unsqueeze(1)
             return x_flat, mixes
 
         shape, dtype = x.size(), x.dtype
@@ -3555,7 +3568,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             )
             return y, post, comb, False
 
-        if envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() and not _is_tpu:
             from sglang.kernels.ops.layernorm.mhc import mhc_pre
 
             norm_kwargs = {}
@@ -3598,6 +3611,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         if (
             envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
             and not _is_hip
+            and not _is_tpu
             and x.shape[0] >= _HC_PRENORM_DEEPGEMM_MIN_TOKENS
         ):
             from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
@@ -4091,7 +4105,7 @@ class DeepseekV4Model(nn.Module):
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
     ):
-        if x.numel() > 0:
+        if x.numel() > 0 and not _is_tpu:
             if _is_xpu:
                 return get_mhc_ops().fused_hc_head(
                     x.contiguous(),

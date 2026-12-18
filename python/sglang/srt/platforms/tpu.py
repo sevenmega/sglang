@@ -441,6 +441,9 @@ class TpuSRTPlatform(TpuDeviceMixin, SRTPlatform):
         _install_tpu_arange_shim()
         _install_tpu_blocking_copy_shim()
         _install_tpu_index_fill_shim()
+        from sglang.srt.hardware_backend.tpu.device_ops import install as install_device_ops
+
+        install_device_ops()
         _disable_torch_compile()
         _patch_dsv4_kv_indexing()
         _install_scc_group_shim()

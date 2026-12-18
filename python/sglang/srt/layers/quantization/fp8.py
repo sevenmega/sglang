@@ -121,6 +121,7 @@ from sglang.srt.utils import (
     is_hip,
     is_musa,
     is_npu,
+    is_tpu,
     is_xpu,
     log_info_on_rank0,
     print_info_once,
@@ -403,6 +404,26 @@ class Fp8Config(QuantizationConfig):
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.radix_attention import RadixAttention
+
+        if is_tpu() and isinstance(layer, (LinearBase, FusedMoE)):
+            # TPU has no FP8 matmul: dense linears dequantize to bf16 at load,
+            # the MoE keeps FP8 weights and runs a bf16 reference kernel.
+            if is_layer_skipped(
+                prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
+            ):
+                return (
+                    UnquantizedLinearMethod()
+                    if isinstance(layer, LinearBase)
+                    else UnquantizedFusedMoEMethod(layer.use_flashinfer_trtllm_moe)
+                )
+            from sglang.srt.hardware_backend.tpu.quantization import (
+                TpuFp8LinearMethod,
+                TpuFp8MoEMethod,
+            )
+
+            if isinstance(layer, LinearBase):
+                return TpuFp8LinearMethod(Fp8LinearMethod(self))
+            return TpuFp8MoEMethod(self)
 
         if isinstance(layer, LinearBase):
             if is_layer_skipped(

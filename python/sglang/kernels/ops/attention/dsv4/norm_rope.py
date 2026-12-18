@@ -8,13 +8,14 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_hip, is_xpu
+from sglang.srt.utils import is_hip, is_tpu, is_xpu
 
 from .kv_layout import KVLayout
 from .utils import make_name
 
 _is_hip = is_hip()
 _is_xpu = is_xpu()
+_is_tpu = is_tpu()
 
 if _is_xpu:
     from sgl_kernel import fused_k_norm_rope_flashmla as fused_k_norm_rope_flashmla_xpu
@@ -155,6 +156,20 @@ def fused_rope_inplace(
         positions: [batch_size] int32 or int64, indices into freqs_cis
         inverse: if True, apply inverse rotation (conjugate freqs)
     """
+    if _is_tpu:
+        from sglang.srt.hardware_backend.tpu.dsv4 import ops as tpu_ops
+
+        cos, sin = tpu_ops.rope_tables_for_positions(
+            freqs_cis, positions, q.device
+        )
+        rope_dim = cos.shape[-1] * 2
+        tpu_ops.apply_rope_tail(q, cos, sin, rope_dim, inverse=inverse, inplace=True)
+        if k is not None:
+            tpu_ops.apply_rope_tail(
+                k, cos, sin, rope_dim, inverse=inverse, inplace=True
+            )
+        return
+
     if _is_hip or _is_xpu:
         from sglang.kernels.ops.attention.dsv4.rope import (
             apply_rotary_emb_triton,
@@ -177,6 +192,16 @@ def fused_norm_rope_inplace(
     freq_cis: torch.Tensor,
     positions: torch.Tensor,
 ) -> None:
+    if _is_tpu:
+        from sglang.srt.hardware_backend.tpu.dsv4 import ops as tpu_ops
+
+        cos, sin = tpu_ops.rope_tables_for_positions(freq_cis, positions, kv.device)
+        normed = tpu_ops.rms_norm(kv, weight, eps)
+        roped = tpu_ops.apply_rope_tail(
+            normed, cos, sin, cos.shape[-1] * 2, inplace=False
+        )
+        kv.copy_(roped)
+        return
     freq_cis = torch.view_as_real(freq_cis).flatten(-2)
     module = _jit_fused_norm_rope_module(kv.dtype, kv.shape[-1], freq_cis.shape[-1])
     module.forward(
@@ -197,6 +222,21 @@ def fused_q_norm_rope(
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
 ) -> None:
+    if _is_tpu:
+        from sglang.srt.hardware_backend.tpu.dsv4 import ops as tpu_ops
+
+        cos, sin = tpu_ops.rope_tables_for_positions(freqs_cis, positions, q_input.device)
+        x = q_input
+        if eps is not None:
+            x = tpu_ops.rms_norm_unweighted(x, eps)
+        rot = tpu_ops.apply_rope_tail(
+            x, cos, sin, cos.shape[-1] * 2, inplace=False
+        )
+        if q_output is q_input:
+            q_input.copy_(rot)
+        else:
+            q_output.copy_(rot)
+        return
     # Reuse the BF16 kernel and preserve its rounding before FP8 conversion.
     # Keep the temporary separate from q_input: callers may reuse the input.
     fp8_output = q_output if q_output.dtype == torch.float8_e4m3fn else None
@@ -220,6 +260,27 @@ def fused_q_norm_rope(
         fp8_output.copy_(q_output)
 
 
+def _tpu_q_indexer_rope_quant(
+    q_input, weight, weight_scale, freqs_cis, positions
+):
+    """TPU indexer Q path: RoPE only, values kept in bf16.
+
+    The TPU C4 indexer backend scores in bf16 against bf16 compressed keys
+    (the same math as the HF reference); the Hadamard rotation + fp8
+    activation quant of the CUDA kernel are logit-preserving approximations
+    that only exist to feed its fp8 scorer. Returns the roped query and
+    ``weight * weight_scale`` per head.
+    """
+    from sglang.srt.hardware_backend.tpu.dsv4 import ops as tpu_ops
+
+    cos, sin = tpu_ops.rope_tables_for_positions(freqs_cis, positions, q_input.device)
+    q = tpu_ops.apply_rope_tail(
+        q_input, cos, sin, cos.shape[-1] * 2, inplace=False
+    ).to(torch.bfloat16).contiguous()
+    weights_out = (weight.float() * float(weight_scale)).unsqueeze(-1)
+    return q, weights_out
+
+
 def fused_q_indexer_rope_hadamard_quant(
     q_input: torch.Tensor,
     weight: torch.Tensor,
@@ -227,6 +288,10 @@ def fused_q_indexer_rope_hadamard_quant(
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    if _is_tpu:
+        return _tpu_q_indexer_rope_quant(
+            q_input, weight, weight_scale, freqs_cis, positions
+        )
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
     q_fp8 = torch.empty(q_input.shape, dtype=torch.float8_e4m3fn, device=q_input.device)
     weights_out = torch.empty(

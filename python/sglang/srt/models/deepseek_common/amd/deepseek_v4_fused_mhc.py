@@ -22,6 +22,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx942_supported,
     is_hip,
+    is_tpu,
 )
 from sglang.srt.utils.device import is_gfx1250_supported
 
@@ -102,6 +103,10 @@ def _is_aiter_gfx95_mhc_available() -> bool:
 
 
 def _is_production_mhc_enabled() -> bool:
+    # TPU has no fused post+pre kernel; the TileLang env flags default to True
+    # and must not enable the cross-layer path there.
+    if is_tpu():
+        return False
     return _is_fused_mhc_post_pre_enabled() or _is_aiter_gfx95_mhc_available()
 
 

@@ -19,7 +19,12 @@ from sglang.srt.layers.attention.dsa.utils import is_dsa_prefill_cp_interleave
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.utils.common import strict_contiguous
 from sglang.srt.runtime_context import get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
+from sglang.srt.utils import (
+    is_gfx95_supported,
+    is_gfx942_supported,
+    is_hip,
+    is_tpu,
+)
 from sglang.srt.utils.device import is_gfx1250_supported, is_npu
 
 _is_hip = is_hip()
@@ -226,11 +231,21 @@ def _use_deep_gemm_hc_prenorm() -> bool:
 
 
 def _use_tilelang_mhc_pre() -> bool:
-    return envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() and not is_hip()
+    # The TileLang mHC kernels compile only for CUDA / Hip targets; TPU has no
+    # target detector, so its mHC runs through the torch path.
+    return (
+        envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        and not is_hip()
+        and not is_tpu()
+    )
 
 
 def _use_tilelang_mhc_post() -> bool:
-    return envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and not is_hip()
+    return (
+        envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()
+        and not is_hip()
+        and not is_tpu()
+    )
 
 
 FP32 = "float32"
@@ -422,6 +437,43 @@ def _hc_split_sinkhorn_triton(
     return pre, post, comb
 
 
+def _hc_split_sinkhorn_torch(
+    mixes: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    hc_mult: int,
+    sinkhorn_iters: int,
+    eps: float,
+):
+    """``hc_split_sinkhorn`` in plain torch, for devices without a compiled
+    mHC kernel (TPU). Same reference math: sigmoid gates on ``pre``/``post``,
+    a row softmax then row/col Sinkhorn on ``comb``."""
+    b, s, _ = mixes.size()
+    hc = hc_mult
+    mix_hc = (2 + hc) * hc
+    n = b * s
+    flat = mixes.reshape(n, mix_hc).float()
+    scale = hc_scale.float()
+    base = hc_base.float()
+
+    pre = torch.sigmoid(flat[:, :hc] * scale[0] + base[:hc]) + eps
+    post = 2 * torch.sigmoid(flat[:, hc : 2 * hc] * scale[1] + base[hc : 2 * hc])
+    comb = flat[:, 2 * hc :].view(n, hc, hc) * scale[2] + base[2 * hc :].view(hc, hc)
+
+    comb = torch.softmax(comb, dim=-1) + eps
+    comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+    for _ in range(sinkhorn_iters - 1):
+        comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+
+    dtype = mixes.dtype
+    return (
+        pre.view(b, s, hc).to(dtype),
+        post.view(b, s, hc).to(dtype),
+        comb.view(b, s, hc, hc).to(dtype),
+    )
+
+
 def hc_split_sinkhorn(
     mixes: torch.Tensor,
     hc_scale: torch.Tensor,
@@ -438,6 +490,10 @@ def hc_split_sinkhorn(
             mixes.new_empty(b, s, hc_mult),
             mixes.new_empty(b, s, hc_mult),
             mixes.new_empty(b, s, hc_mult, hc_mult),
+        )
+    if is_tpu():
+        return _hc_split_sinkhorn_torch(
+            mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps
         )
     if is_gfx1250_supported():
         # TileLang's CK-backed addressing doesn't compile on gfx1250; use the
@@ -1888,7 +1944,12 @@ def _mhc_pre_torch(
 
     x_flat = residual.view(s, n * h).float()
     rsqrt = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + rms_eps)
-    mixes = F.linear(x_flat, fn) * rsqrt
+    if is_tpu():
+        # fp32 matmul returns NaN on TPU; the operands are bf16 values upcast
+        # above, so the bf16 linear is the same product to rounding.
+        mixes = F.linear(x_flat.bfloat16(), fn.bfloat16()).float() * rsqrt
+    else:
+        mixes = F.linear(x_flat, fn) * rsqrt
 
     pre_raw = mixes[:, :n]
     post_raw = mixes[:, n : 2 * n]
@@ -2765,11 +2826,22 @@ def hc_mix_stats_sinkhorn_deepgemm(
     return pre, post, comb
 
 
+def _mhc_combine_torch(
+    x_flat: torch.Tensor, pre: torch.Tensor, hc: int, out_dtype: torch.dtype
+) -> torch.Tensor:
+    m = x_flat.shape[0]
+    h = x_flat.shape[1] // hc
+    x = x_flat.view(m, hc, h).float()
+    return (pre.float().unsqueeze(-1) * x).sum(dim=1).to(out_dtype)
+
+
 def mhc_combine(
     x_flat: torch.Tensor, pre: torch.Tensor, hc: int, out_dtype: torch.dtype
 ) -> torch.Tensor:
     """Fused y[m, h] = sum_k pre[m, k] * x_flat[m, k*H + h]."""
     assert x_flat.stride(1) == 1
+    if is_tpu():
+        return _mhc_combine_torch(x_flat, pre, hc, out_dtype)
     m = x_flat.shape[0]
     h = x_flat.shape[1] // hc
     y = torch.empty((m, h), dtype=out_dtype, device=x_flat.device)

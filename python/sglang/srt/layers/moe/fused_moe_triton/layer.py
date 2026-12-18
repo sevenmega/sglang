@@ -655,9 +655,18 @@ class FusedMoE(torch.nn.Module):
                 f"quant_method={type(self.quant_method).__name__})."
             )
 
-        self.dispatcher = create_moe_dispatcher(
-            self.moe_runner_config, quant_method=self.quant_method
-        )
+        if self.quant_method.get_moe_runner_backend(self) is None:
+            # A direct kernel path (no MoeRunner backend): the Standard
+            # dispatcher maps global expert ids to local ones when EP > 1.
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                StandardDispatcher,
+            )
+
+            self.dispatcher = StandardDispatcher(self.moe_runner_config)
+        else:
+            self.dispatcher = create_moe_dispatcher(
+                self.moe_runner_config, quant_method=self.quant_method
+            )
         # Dispatchers are not nn.Modules, so they cannot register their own
         # buffers; the AITER expert mask would not survive a memory-saver resume.
         expert_mask = getattr(self.dispatcher, "expert_mask_gpu", None)

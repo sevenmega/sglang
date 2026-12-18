@@ -25,12 +25,13 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
 from sglang.srt.runtime_context import get_flags, get_model
-from sglang.srt.utils import is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_hip, is_npu, is_tpu, is_xpu
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
 _is_npu = is_npu()
+_is_tpu = is_tpu()
 _is_xpu = is_xpu()
 
 
@@ -150,7 +151,12 @@ class HashTopK(nn.Module):
         elif self.score_func == "sigmoid":
             scores = router_logits.sigmoid()
         else:
-            scores = torch.nn.functional.softplus(router_logits).sqrt()
+            from sglang.srt.hardware_backend.tpu.device_ops import sqrt_softplus
+
+            if router_logits.device.type in ("tpu", "privateuseone"):
+                scores = sqrt_softplus(router_logits)
+            else:
+                scores = torch.nn.functional.softplus(router_logits).sqrt()
 
         num_token = scores.shape[0]
 
@@ -245,6 +251,8 @@ class HashTopK(nn.Module):
 
         if _is_xpu:
             topk_weights, topk_ids = self._forward_xpu(router_logits, input_ids)
+        elif _is_tpu:
+            topk_weights, topk_ids = self._forward_torch(router_logits, input_ids)
         elif envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.get():
             from sglang.kernels.ops.moe.dsv4 import hash_topk
 

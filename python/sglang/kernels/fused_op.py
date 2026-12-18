@@ -162,6 +162,7 @@ _PLATFORM_METHODS: Dict[str, Tuple[str, ...]] = {
     "xpu": ("forward_xpu",),
     "mlu": ("forward_mlu",),
     "cpu": ("forward_cpu",),
+    "tpu": ("forward_tpu",),
 }
 
 
@@ -181,6 +182,7 @@ def _platform_key() -> str:
         is_mlu,
         is_musa,
         is_npu,
+        is_tpu,
         is_xpu,
     )
 
@@ -192,6 +194,8 @@ def _platform_key() -> str:
         return "cpu"
     if is_npu():
         return "npu"
+    if is_tpu():
+        return "tpu"
     if is_xpu():
         return "xpu"
     if is_musa():

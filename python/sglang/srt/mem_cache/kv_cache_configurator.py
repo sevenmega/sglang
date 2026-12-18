@@ -133,6 +133,7 @@ from sglang.srt.utils.device import (
     is_float4_e2m1fn_x2,
     is_hip,
     is_npu,
+    is_tpu,
 )
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
@@ -2173,7 +2174,14 @@ class KVCacheConfigurator:
         # follows the same fixed ring ownership as GPU. Do not replace the
         # configurator's C4-SWA/C128-request budgets with a paged allocator
         # estimate: arch22 cache_mode=2 consumes explicit flat state_locs.
-        if _is_npu:
+        if is_tpu():
+            from sglang.srt.hardware_backend.tpu.dsv4.memory_pool import (
+                TpuDsv4TokenToKVPool,
+            )
+
+            pool_cls = TpuDsv4TokenToKVPool
+            kv_layout_kwargs = {}
+        elif _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
                 DSV4NPUTokenToKVPool,
             )

@@ -2022,7 +2022,14 @@ def initialize_dummy_weights(
             if name.endswith(("weight_scale_inv", "weight_scale_2")):
                 param.fill_(1.0)
                 continue
-            generator = torch.Generator(device=param.data.device)
+            # TPU has no PrivateUse1 generator hook: torch.Generator(device=tpu)
+            # raises. Draw on the CPU and copy; the values only feed perf runs.
+            generator_device = (
+                "cpu"
+                if param.data.device.type in ("tpu", "privateuseone")
+                else param.data.device
+            )
+            generator = torch.Generator(device=generator_device)
             generator.manual_seed(seed)
             # Tensor subclasses such as MXFP8 wrappers expose a low-bit raw
             # storage dtype through `.data`, but their wrapper `uniform_` also
@@ -2033,6 +2040,13 @@ def initialize_dummy_weights(
                 tmp_param = param.data.to(torch.float16)
                 tmp_param = tmp_param.uniform_(low, high, generator=generator).to(dtype)
                 param.data.copy_(tmp_param)
+            elif param.data.device.type in ("tpu", "privateuseone"):
+                # The device RNG is not seeded by a CPU generator: draw on the
+                # host and copy the values over.
+                host = torch.empty(
+                    param.data.shape, dtype=param.dtype
+                ).uniform_(low, high, generator=generator)
+                param.data.copy_(host)
             else:
                 param.uniform_(low, high, generator=generator)
 

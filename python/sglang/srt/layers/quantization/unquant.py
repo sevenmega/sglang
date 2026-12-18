@@ -1961,8 +1961,33 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
 
         return self.runner.run(dispatch_output, layer)
 
-    def forward_tpu(self, *args, **kwargs) -> CombineInput:
-        raise NotImplementedError("The TPU backend currently does not support MoE.")
+    def forward_tpu(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output: DispatchOutput,
+    ) -> CombineInput:
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        x = dispatch_output.hidden_states
+        topk_output = dispatch_output.topk_output
+        cfg = self.moe_runner_config
+        topk_weights, topk_ids, _ = topk_output
+        swiglu_limit = cfg.swiglu_limit
+        if swiglu_limit is None:
+            swiglu_limit = getattr(layer, "swiglu_limit", None)
+        from sglang.srt.hardware_backend.tpu.quantization import _moe_experts_torch
+
+        out = _moe_experts_torch(
+            x,
+            topk_ids,
+            topk_weights,
+            layer.w13_weight,
+            layer.w2_weight,
+            None,
+            None,
+            swiglu_limit,
+        )
+        return StandardCombineInput(hidden_states=out)
 
     def forward_musa(self, *args, **kwargs) -> CombineInput:
         return self.forward_cuda(*args, **kwargs)

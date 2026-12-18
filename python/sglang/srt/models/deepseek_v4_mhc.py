@@ -55,11 +55,12 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_tpu, is_xpu
 
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
 _is_npu = is_npu()
+_is_tpu = is_tpu()
 _is_xpu = is_xpu()
 
 
@@ -478,7 +479,14 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     else:
         x_flat = x_flat.float()
         rsqrt = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + cfg.rms_eps)
-        mixes = (F.linear(x_flat, hc.fn) * rsqrt).unsqueeze(1)
+        if _is_tpu:
+            # fp32 matmul returns NaN on TPU; the operands are bf16 values
+            # upcast above, so the bf16 linear is the same product to rounding.
+            mixes = (
+                F.linear(x_flat.bfloat16(), hc.fn.bfloat16()).float() * rsqrt
+            ).unsqueeze(1)
+        else:
+            mixes = (F.linear(x_flat, hc.fn) * rsqrt).unsqueeze(1)
     if _is_xpu:
         from sglang.srt.models.deepseek_v4 import get_mhc_ops
 
@@ -606,6 +614,7 @@ def _combine(
     x, apply_pre = state.residual, state.pre
     if _is_npu and cfg.pre_from_prev:
         return _npu_combine_premix(hc, state, x, apply_pre)
+    # mhc_combine has a torch fallback inside for TPU.
     from sglang.kernels.ops.layernorm.mhc import mhc_combine
 
     quantize = quantized is not None
@@ -707,7 +716,7 @@ def post(
 
         return mhc_post(x, residual, post_mix, comb)
 
-    if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get():
+    if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and not _is_tpu:
         if (
             cfg.pre_from_prev
             and get_platform().is_sm90

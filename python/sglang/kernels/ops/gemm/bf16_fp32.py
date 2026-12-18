@@ -106,6 +106,14 @@ def hpc_bf16xfp32_gemm_enabled() -> bool:
 def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     if x.is_cuda and x.dtype == torch.bfloat16 and y.dtype == torch.bfloat16:
         return torch.mm(x, y.t(), out_dtype=torch.float32)
+    if x.device.type in ("tpu", "privateuseone"):
+        # fp32 matmul is broken on TPU (aborts natively / NaN under PPL);
+        # the operands are bf16 in practice, so multiply in bf16 and widen.
+        if x.dtype != torch.bfloat16:
+            x = x.bfloat16()
+        if y.dtype != torch.bfloat16:
+            y = y.bfloat16()
+        return torch.mm(x, y.t().contiguous()).float()
     return torch.mm(x.float(), y.float().t())
 
 

@@ -26,11 +26,19 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_spec,
 )
-from sglang.srt.utils import get_device_capability, is_hip, is_musa, is_npu, is_sail
+from sglang.srt.utils import (
+    get_device_capability,
+    is_hip,
+    is_musa,
+    is_npu,
+    is_sail,
+    is_tpu,
+)
 
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_hip = is_hip()
+_is_tpu = is_tpu()
 _is_sail = is_sail()
 
 logger = logging.getLogger(__name__)
@@ -213,6 +221,10 @@ def create_dsv4_backend(runner):
         raise ValueError(
             f"DeepSeek-V4 cutedsl_h16 prefill requires CUDA SM90, not {platform}."
         )
+    if _is_tpu:
+        from sglang.srt.hardware_backend.tpu.dsv4.backend import Dsv4TpuAttnBackend
+
+        return Dsv4TpuAttnBackend(runner)
     if _is_npu:
         from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
             DeepseekV4AscendAttnBackend,

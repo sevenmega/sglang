@@ -493,6 +493,11 @@ class DeepseekV2MLP(nn.Module):
                     bias=0,
                     interleaved=False,
                 )
+            elif gate_up.device.type in ("tpu", "privateuseone"):
+                # No fused clamp kernel on TPU: same math in torch.
+                gate, up = gate_up.chunk(2, dim=-1)
+                limit = self.swiglu_limit
+                x = F.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
             else:
                 M, N = gate_up.shape
                 x = gate_up.new_empty((M, N // 2))

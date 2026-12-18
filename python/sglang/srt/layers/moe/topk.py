@@ -1081,6 +1081,12 @@ def fused_topk_torch_native(
         elif scoring_func == "sigmoid":
             return gating_output.sigmoid()
         elif scoring_func == "sqrtsoftplus":
+            from sglang.srt.hardware_backend.tpu.device_ops import (
+                sqrt_softplus,
+            )
+
+            if gating_output.device.type in ("tpu", "privateuseone"):
+                return sqrt_softplus(gating_output)
             return F.softplus(gating_output).sqrt()
         else:
             raise ValueError(f"Invalid scoring function: {scoring_func}")
@@ -1591,7 +1597,12 @@ def biased_topk_impl(
     if scoring_func == "sigmoid":
         scores = gating_output.sigmoid()
     elif scoring_func == "sqrtsoftplus":
-        scores = torch.nn.functional.softplus(gating_output).sqrt()
+        from sglang.srt.hardware_backend.tpu.device_ops import sqrt_softplus
+
+        if gating_output.device.type in ("tpu", "privateuseone"):
+            scores = sqrt_softplus(gating_output)
+        else:
+            scores = torch.nn.functional.softplus(gating_output).sqrt()
 
     num_token = scores.shape[0]
     num_experts = scores.shape[1]
