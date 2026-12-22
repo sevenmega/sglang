@@ -223,9 +223,14 @@ def _moe_experts_torch(x, topk_ids, topk_weights, w13, w2, s13, s2, swiglu_limit
     # intermediate shard and every expert is local; the caller all-reduces.
     # Routing table to host (tiny: [T, k]); the device has no nonzero-loop that
     # is cheap, and each expert's rows are gathered on device.
+    dev = x.device
+    if dev.type in ("tpu", "privateuseone"):
+        # Device-to-host reads are not ordered against the compute stream;
+        # wait for the router's topk before reading the routing table (the
+        # adapter saw allocator poison as expert ids without it).
+        torch.tpu.synchronize()
     idx_host = topk_ids.detach().to("cpu", dtype=torch.int64).tolist()
     wts_host = topk_weights.detach().float().to("cpu")
-    dev = x.device
     per_expert: dict = {}
     for t, row in enumerate(idx_host):
         for slot, e in enumerate(row):

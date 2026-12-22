@@ -20,6 +20,19 @@ from typing import Optional, Tuple
 import torch
 
 _ROPE_TABLE_CACHE: dict = {}
+_DEV_TYPES = ("tpu", "privateuseone")
+
+
+def to_host(t: torch.Tensor) -> torch.Tensor:
+    """Copy a device tensor to the CPU after waiting for the kernel stream.
+
+    Device-to-host reads are not ordered against the compute stream on this
+    backend; an unsynchronized read returns allocator poison or stale data
+    (the adapter saw 0x08080808 as positions and expert ids without the wait).
+    """
+    if isinstance(t, torch.Tensor) and t.device.type in _DEV_TYPES:
+        torch.tpu.synchronize()
+    return t.detach().to("cpu")
 
 
 def _host_cos_sin(freqs_cis: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -55,7 +68,7 @@ def rope_tables_for_positions(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Gather (cos, sin) fp32 [T, dim//2] for ``positions``, on ``device``."""
     cos_h, sin_h = _host_cos_sin(freqs_cis)[:2]
-    pos_h = positions.detach().to("cpu", dtype=torch.int64)
+    pos_h = to_host(positions).to(torch.int64)
     if pos_h.dim() > 1:
         pos_h = pos_h.reshape(-1)
     cos = cos_h.index_select(0, pos_h).to(device)

@@ -43,6 +43,13 @@ def main():
     ap.add_argument("--ep-size", type=int, default=None)
     ap.add_argument("--context-length", type=int, default=2048)
     ap.add_argument("--disable-radix-cache", action="store_true")
+    ap.add_argument(
+        "--disable-chunked-prefix-cache",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="chunked prefix cache is auto-disabled on TPU; pass explicitly to "
+        "avoid hanging",
+    )
     ap.add_argument("--watchdog-timeout", type=float, default=1800)
     ap.add_argument(
         "--loader-extra-config",
@@ -84,6 +91,7 @@ def main():
         context_length=args.context_length,
         base_gpu_id=args.device_id,
         disable_radix_cache=args.disable_radix_cache,
+        disable_chunked_prefix_cache=args.disable_chunked_prefix_cache,
         # The overlap scheduler runs the forward on a second stream; torch_tpu
         # has no event/stream interplay with SCCL, so keep it single-threaded.
         disable_overlap_schedule=not args.overlap,
@@ -102,6 +110,12 @@ def main():
         ids = [t[1] for t in out["meta_info"]["output_token_logprobs"]]
         print(f"trial{trial} TEXT: {out['text']!r}", flush=True)
         print(f"trial{trial} IDS : {ids}", flush=True)
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_DSV4_TPU_DEBUG.get():
+            with open("/tmp/real_dbg.log", "a") as f:
+                f.write(f"trial{trial} TEXT: {out['text']!r}\n")
+                f.write(f"trial{trial} IDS : {ids}\n")
         print(
             f"trial{trial} DECODE STEP: "
             f"{elapsed / args.max_new_tokens * 1000:.1f} ms",

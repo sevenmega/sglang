@@ -27,6 +27,8 @@ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
 logger = logging.getLogger(__name__)
 
+_DEV_TYPES = ("tpu", "privateuseone")
+
 
 class Dsv4TpuAttnBackend(AttentionBackend):
     def __init__(self, runner):
@@ -77,14 +79,14 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         mode = forward_batch.forward_mode
         positions = forward_batch.positions
         if positions is not None:
-            pos_host = positions.detach().to("cpu", dtype=torch.int64).tolist()
+            pos_host = tpu_ops.to_host(positions).to(torch.int64).tolist()
         else:
             pos_host = None
         segments = []
         if mode.is_decode_or_idle():
             bs = forward_batch.batch_size
-            req_slots = forward_batch.req_pool_indices.detach().to("cpu", dtype=torch.int64).tolist()
-            seq_lens = forward_batch.seq_lens.detach().to("cpu", dtype=torch.int64).tolist()
+            req_slots = tpu_ops.to_host(forward_batch.req_pool_indices).to(torch.int64).tolist()
+            seq_lens = tpu_ops.to_host(forward_batch.seq_lens).to(torch.int64).tolist()
             for i in range(bs):
                 p = int(pos_host[i]) if pos_host is not None else int(seq_lens[i]) - 1
                 segments.append(
@@ -92,15 +94,15 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 )
         else:
             bs = forward_batch.batch_size
-            req_slots = forward_batch.req_pool_indices.detach().to("cpu", dtype=torch.int64).tolist()
+            req_slots = tpu_ops.to_host(forward_batch.req_pool_indices).to(torch.int64).tolist()
             if forward_batch.extend_seq_lens_cpu is not None:
                 ext_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
             else:
-                ext_lens = forward_batch.extend_seq_lens.detach().to("cpu", dtype=torch.int64).tolist()
+                ext_lens = tpu_ops.to_host(forward_batch.extend_seq_lens).to(torch.int64).tolist()
             if forward_batch.extend_prefix_lens_cpu is not None:
                 prefixes = [int(x) for x in forward_batch.extend_prefix_lens_cpu]
             elif forward_batch.extend_prefix_lens is not None:
-                prefixes = forward_batch.extend_prefix_lens.detach().to("cpu", dtype=torch.int64).tolist()
+                prefixes = tpu_ops.to_host(forward_batch.extend_prefix_lens).to(torch.int64).tolist()
             else:
                 prefixes = [0] * bs
             off = 0
@@ -266,8 +268,8 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 new_gate[:, ratio:] = cgate[..., head_dim:] + bias_cb.unsqueeze(0)
                 # Previous window's Ca series goes to the first half.
                 if n_windows > 1:
-                    new_kv[:, 1:, :ratio] = ckv[:-1, :, :head_dim]
-                    new_gate[:, 1:, :ratio] = cgate[:-1, :, :head_dim] + bias_ca.unsqueeze(0)
+                    new_kv[1:, :ratio] = ckv[:-1, :, :head_dim]
+                    new_gate[1:, :ratio] = cgate[:-1, :, :head_dim] + bias_ca.unsqueeze(0)
                 if st["prior_kv"] is not None:
                     new_kv[0, :ratio] = st["prior_kv"].to(new_kv.dtype)
                     new_gate[0, :ratio] = st["prior_gate"].to(new_gate.dtype)
@@ -304,7 +306,7 @@ class Dsv4TpuAttnBackend(AttentionBackend):
     def _window_rope_tables(self, compressor, positions: torch.Tensor):
         freqs = compressor.freqs_cis
         cos_h, sin_h = tpu_ops.host_cos_sin(freqs)
-        pos_h = positions.detach().to("cpu", dtype=torch.int64)
+        pos_h = tpu_ops.to_host(positions).to(torch.int64)
         return cos_h.index_select(0, pos_h).to(self.device), sin_h.index_select(0, pos_h).to(self.device)
 
     def forward_core_compressor(
@@ -394,11 +396,13 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 s = torch.matmul(
                     q_seg[:, h, :].bfloat16(), keys.bfloat16().t().contiguous()
                 ).float()
-                s = F.relu(s) * c4_indexer.softmax_scale
+                # weight_scale (softmax_scale * n_heads**-0.5) is already
+                # folded into `weights` by the indexer Q path.
+                s = F.relu(s)
                 scores = scores + s * w_seg[:, h : h + 1]
             # Causal mask and host top-k (small tensors; matches the adapter).
-            scores_h = scores.detach().cpu()
-            slots_h = slots.detach().cpu().tolist()
+            scores_h = tpu_ops.to_host(scores)
+            slots_h = tpu_ops.to_host(slots).tolist()
             for i, r in enumerate(rows):
                 thr = thresholds[i]
                 row_scores = scores_h[i, :thr].clone()
@@ -488,7 +492,7 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 for h in range(H):
                     qh = q_row[h : h + 1]  # [1, D]
                     s = torch.matmul(qh, keys_t).float()  # [1, K]
-                    s = s.view(K)
+                    s = s.view(K) * layer.scaling
                     s = torch.cat(
                         [s, sink[h].float().view(1)], dim=0
                     )

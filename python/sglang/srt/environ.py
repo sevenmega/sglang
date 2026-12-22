@@ -529,6 +529,10 @@ class Envs:
     # tensor shapes), via a TorchDispatchMode installed in the TPU platform's
     # init_backend. Debug-only and very verbose. See hardware_backend/tpu/trace.py.
     SGLANG_DEBUG_TPU_TRACE = EnvBool(False)
+    # Log DSV4 TPU debug info (in-tree generated token ids/text per trial and
+    # per-layer tensor stats) to /tmp/real_dbg.log for diffing against the
+    # golden adapter logs. Debug-only; adds device synchronizations.
+    SGLANG_DSV4_TPU_DEBUG = EnvBool(False)
     # Use the tilelang PPL online-softmax flash-attention kernel for the TPU
     # attention backend instead of the per-head 2D-matmul loop. On any error
     # (kernel build/launch) the backend falls back to the torch loop.

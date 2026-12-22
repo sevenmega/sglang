@@ -44,17 +44,16 @@ def precompute_freqs_cis(
     # values are unreliable on the TPU device (arithmetic on device tensors
     # returns garbage). Device code reads it through the host-side cos/sin
     # split in hardware_backend/tpu/dsv4/ops.py.
-    freqs = 1.0 / (
-        base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim)
-    )
-    if original_seq_len > 0:
-        low, high = find_correction_range(
-            beta_fast, beta_slow, dim, base, original_seq_len
-        )
-        smooth = 1 - linear_ramp_factor(low, high, dim // 2)
-        freqs = freqs / factor * (1 - smooth) + freqs * smooth
-
     with torch.device("cpu"):
+        freqs = 1.0 / (
+            base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim)
+        )
+        if original_seq_len > 0:
+            low, high = find_correction_range(
+                beta_fast, beta_slow, dim, base, original_seq_len
+            )
+            smooth = 1 - linear_ramp_factor(low, high, dim // 2)
+            freqs = freqs / factor * (1 - smooth) + freqs * smooth
         t = torch.arange(seqlen)
         freqs = torch.outer(t, freqs)
         freqs_cis = torch.polar(torch.ones_like(freqs), freqs)

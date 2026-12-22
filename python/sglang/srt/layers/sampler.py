@@ -344,6 +344,19 @@ class Sampler(nn.Module):
                 )
 
         _trace_e2e_sampler("forward_returned")
+        if envs.SGLANG_DSV4_TPU_DEBUG.get() and hasattr(torch, "tpu"):
+            try:
+                import os
+
+                torch.tpu.synchronize()
+                _ids = batch_next_token_ids.detach().to("cpu").tolist()
+                with open("/tmp/real_dbg.log", "a") as _f:
+                    _f.write(
+                        f"[tp dbg r{get_parallel().tp_rank} p{os.getpid()}] "
+                        f"sampler.ids: {_ids}\n"
+                    )
+            except Exception:
+                pass
         return batch_next_token_ids
 
     def _sample_from_probs(

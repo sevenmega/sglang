@@ -2035,11 +2035,21 @@ def initialize_dummy_weights(
             # storage dtype through `.data`, but their wrapper `uniform_` also
             # updates side tensors such as block scales.
             if torch.finfo(param.dtype).bits < 16:
-                # uniform_ doesn't support < 16-bit datatypes (FP8)
+                # uniform_ doesn't support < 16-bit datatypes (FP8). On TPU the
+                # device cannot cast fp8 to fp16 in place (CopyFrom rejects the
+                # pair), so draw on the host and copy the fp8 bytes over.
                 dtype = param.data.dtype
-                tmp_param = param.data.to(torch.float16)
-                tmp_param = tmp_param.uniform_(low, high, generator=generator).to(dtype)
-                param.data.copy_(tmp_param)
+                if param.data.device.type in ("tpu", "privateuseone"):
+                    host = (
+                        torch.empty(param.data.shape, dtype=torch.float16)
+                        .uniform_(low, high, generator=generator)
+                        .to(dtype)
+                    )
+                    param.data.copy_(host)
+                else:
+                    tmp_param = param.data.to(torch.float16)
+                    tmp_param = tmp_param.uniform_(low, high, generator=generator).to(dtype)
+                    param.data.copy_(tmp_param)
             elif param.data.device.type in ("tpu", "privateuseone"):
                 # The device RNG is not seeded by a CPU generator: draw on the
                 # host and copy the values over.

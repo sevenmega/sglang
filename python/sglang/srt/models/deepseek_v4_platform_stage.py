@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
@@ -256,6 +257,12 @@ class NonCudaDecoderMixin:
         Optional[torch.Tensor],
     ]:
         use_fused = self.use_fused_mhc_post_pre
+        dbg = None
+        if envs.SGLANG_DSV4_TPU_DEBUG.get():
+            from sglang.srt.hardware_backend.tpu.dsv4.debug import dbg_tensor
+
+            dbg = dbg_tensor
+            dbg(f"L{self.layer_id}.hs_in", hidden_states)
 
         fused = None
         if prev_residual is not None and use_fused:
@@ -315,6 +322,8 @@ class NonCudaDecoderMixin:
                 forward_batch=forward_batch,
                 x_quant=x_quant,
             )
+        if dbg is not None:
+            dbg(f"L{self.layer_id}.attn_out_raw", hidden_states)
 
         del fused
         residual, hidden_states, post, comb = _prepare_ffn_input(
@@ -327,6 +336,8 @@ class NonCudaDecoderMixin:
             input_ids=input_ids,
             input_ids_global=input_ids_global,
         )
+        if dbg is not None:
+            dbg(f"L{self.layer_id}.moe_summed", hidden_states)
 
         if not use_fused:
             hidden_states = self.hc_post(hidden_states, residual, post, comb)
