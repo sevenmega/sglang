@@ -11,6 +11,12 @@ import argparse
 import os
 import time
 
+# The TPU platform plugin activates on SGLANG_USE_TPU=1 (or a PPL_PROJECT_ROOT
+# in the environment); without it SGLang reports "No accelerator ... or platform
+# plugin is available" before any TPU code runs. Default it here, before
+# sglang resolves the platform at import time.
+os.environ.setdefault("SGLANG_USE_TPU", "1")
+
 import sglang as sgl
 
 DEFAULT_MODEL = "/data/models/Qwen3-0.6B"
@@ -57,6 +63,10 @@ def main():
         args.ep_size = args.tp_size if "DeepSeek-V4" in os.path.basename(
             args.model_path.rstrip("/")
         ) else 1
+    # The platform reconciles base_gpu_id with SGLANG_TPU_DEVICE_ID (which
+    # tpu_env.sh exports as 0); pin it to the chip this run asks for so a
+    # sourced env file cannot move a --device-id 2 job onto chip 0.
+    os.environ["SGLANG_TPU_DEVICE_ID"] = str(args.device_id)
 
     if args.tp_size > 1:
         # tpudnnSetupC2CTopology() reads the rank table from LOCAL_WORLD_SIZE,

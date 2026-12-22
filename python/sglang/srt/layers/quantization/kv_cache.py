@@ -49,6 +49,28 @@ class BaseKVCacheMethod(QuantizeMethodBase):
         raise RuntimeError(f"{self.__class__.__name__}.apply should not be called.")
 
     def process_weights_after_loading(self, layer) -> None:
+        if getattr(layer.k_scale, "device", None) is not None and layer.k_scale.device.type in (
+            "tpu",
+            "privateuseone",
+        ):
+            # Scalar comparisons on device tensors fail on TPU ("Dimension
+            # specified as -1 but tensor has no dimensions"); read the two
+            # scalars on the host.
+            k_val = float(layer.k_scale.detach().to("cpu").float().reshape(-1)[0])
+            v_val = float(layer.v_scale.detach().to("cpu").float().reshape(-1)[0])
+            k_scale = k_val if k_val > 0.0 else (1.0 if v_val <= 0.0 else v_val)
+            v_scale = v_val if v_val > 0.0 else (1.0 if k_val <= 0.0 else k_val)
+            layer.k_scale = torch.nn.Parameter(
+                torch.tensor(k_scale, dtype=torch.float32), requires_grad=False
+            )
+            layer.v_scale = torch.nn.Parameter(
+                torch.tensor(v_scale, dtype=torch.float32), requires_grad=False
+            )
+            layer.k_scale._skip_weight_check = True
+            layer.v_scale._skip_weight_check = True
+            layer.k_scale_float = k_scale
+            layer.v_scale_float = v_scale
+            return
         if layer.k_scale > 0.0 and layer.v_scale > 0.0:
             # We prefer to use separate k_scale and v_scale if present
             k_scale = layer.k_scale.to("cpu").tolist()
