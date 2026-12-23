@@ -1067,6 +1067,24 @@ class TopK(BaseFusedOp):
 # ------------------------------- TopK implementation -------------------------------------
 
 
+_TPU_ROUTER_BIAS_CACHE: dict = {}
+
+
+def _tpu_router_bias_bf16(bias: torch.Tensor):
+    key = (id(bias), bias._version, str(bias.device), tuple(bias.shape))
+    got = _TPU_ROUTER_BIAS_CACHE.get(key)
+    if got is not None:
+        return got[0]
+    if bias.dim() != 1:
+        return None
+    out = bias.detach().to(torch.bfloat16).reshape(1, 1, 1, -1).contiguous()
+    _TPU_ROUTER_BIAS_CACHE[key] = (out, bias)
+    if len(_TPU_ROUTER_BIAS_CACHE) > 64:
+        for k in list(_TPU_ROUTER_BIAS_CACHE)[:32]:
+            _TPU_ROUTER_BIAS_CACHE.pop(k, None)
+    return out
+
+
 def fused_topk_torch_native(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -1093,6 +1111,33 @@ def fused_topk_torch_native(
 
     if correction_bias is not None:
         n_routed_experts = gating_output.shape[-1]
+        if (
+            scoring_func == "sqrtsoftplus"
+            and renormalize
+            and gating_output.device.type in ("tpu", "privateuseone")
+            and gating_output.dtype == torch.bfloat16
+            and correction_bias.dtype in (torch.bfloat16, torch.float32)
+            and n_routed_experts <= 65535
+            and hasattr(torch.ops, "my_ops")
+            and hasattr(torch.ops.my_ops, "dsv4_router_act")
+            and hasattr(torch.ops.my_ops, "dsv4_router_weights")
+        ):
+            bias4 = _tpu_router_bias_bf16(correction_bias)
+            if bias4 is not None:
+                M = gating_output.shape[0]
+                x4 = gating_output.reshape(1, M, 1, n_routed_experts).contiguous()
+                scores4, sel4 = torch.ops.my_ops.dsv4_router_act(x4, bias4)
+                topk_ids = torch.topk(
+                    sel4.reshape(M, n_routed_experts),
+                    k=topk,
+                    dim=-1,
+                    sorted=False,
+                ).indices
+                idx4 = (
+                    topk_ids.reshape(1, M, 1, topk).to(torch.int32).contiguous()
+                )
+                w4 = torch.ops.my_ops.dsv4_router_weights(scores4, idx4, 1.0)
+                return w4.reshape(M, topk).to(torch.float32), topk_ids
         scores = scoring_func_impl(gating_output)
         scores_for_choice = scores.view(
             -1, n_routed_experts

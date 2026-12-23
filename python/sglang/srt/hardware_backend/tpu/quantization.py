@@ -104,6 +104,11 @@ class TpuFp8LinearMethod(LinearMethodBase):
         scale = getattr(layer, "weight_scale_inv", None)
         if weight.dtype == torch.float8_e4m3fn:
             if scale is not None:
+                if getattr(layer, "_tpu_keep_fp8", False):
+                    # Retain the fp8 operand + block scales for TPU fused kernels
+                    # (e.g. fused_wqa_wqb_wkv_norm_forward) that consume them directly.
+                    layer._tpu_fp8_weight = weight.data.detach()
+                    layer._tpu_fp8_scale = scale.data.detach()
                 w_bf16 = _dequant_block_fp8(weight.data, scale.data)
             else:
                 w_bf16 = weight.data.to(torch.bfloat16)
@@ -175,10 +180,62 @@ class TpuFp8MoEMethod(FusedMoEMethodBase):
         self.runner = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # Keep fp8 weights + scales on the device; dequantize lazily per expert
-        # into bf16 only when running the reference loop (the full dequant of
-        # 32 experts x 2048 x 4096 would not fit beside the checkpoint).
-        pass
+        # Keep fp8 weights + scales on the device and transpose them once into
+        # the layout `fused_moe_w8a8_ep` reads ([E, K, N]); the checkpoint
+        # layout is [E, N, K].
+        w13 = layer.w13_weight
+        w2 = layer.w2_weight
+        s13 = getattr(layer, "w13_weight_scale_inv", None)
+        s2 = getattr(layer, "w2_weight_scale_inv", None)
+        if (
+            w13.dtype != torch.float8_e4m3fn
+            or w2.dtype != torch.float8_e4m3fn
+            or s13 is None
+            or s2 is None
+        ):
+            return
+        n_local, w13_up, hidden = w13.shape
+        inter = w13_up // 2
+        if (
+            w13_up % 2
+            or inter % QUANT_BLOCK
+            or hidden % QUANT_BLOCK
+            or s13.shape != (n_local, w13_up // QUANT_BLOCK, hidden // QUANT_BLOCK)
+            or s2.shape != (n_local, hidden // QUANT_BLOCK, inter // QUANT_BLOCK)
+        ):
+            return
+        dev = w13.device
+        if dev.type in ("tpu", "privateuseone"):
+            torch.tpu.synchronize()
+        ib = inter // QUANT_BLOCK
+        gate_w = w13[:, :inter, :].transpose(1, 2).contiguous()
+        up_w = w13[:, inter:, :].transpose(1, 2).contiguous()
+        down_w = w2.transpose(1, 2).contiguous()
+        gate_s = s13[:, :ib, :].transpose(1, 2).contiguous().float()
+        up_s = s13[:, ib:, :].transpose(1, 2).contiguous().float()
+        down_s = s2.transpose(1, 2).contiguous().float()
+        layer.register_buffer("_tpu_gate_w", gate_w, persistent=False)
+        layer.register_buffer("_tpu_up_w", up_w, persistent=False)
+        layer.register_buffer("_tpu_down_w", down_w, persistent=False)
+        layer.register_buffer("_tpu_gate_s", gate_s, persistent=False)
+        layer.register_buffer("_tpu_up_s", up_s, persistent=False)
+        layer.register_buffer("_tpu_down_s", down_s, persistent=False)
+        layer.register_buffer(
+            "_tpu_expert_ids",
+            torch.arange(n_local, dtype=torch.int32, device=dev),
+            persistent=False,
+        )
+        layer._tpu_fp8_ep = True
+        # Drop the checkpoint-layout copies; only one representation fits.
+        for name in (
+            "w13_weight",
+            "w2_weight",
+            "w13_weight_scale_inv",
+            "w2_weight_scale_inv",
+        ):
+            p = getattr(layer, name, None)
+            if p is not None:
+                p.data = torch.empty(0, dtype=p.dtype, device=p.device)
 
     def apply(self, layer: torch.nn.Module, dispatch_output) -> "CombineInput":
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -191,6 +248,12 @@ class TpuFp8MoEMethod(FusedMoEMethodBase):
         if swiglu_limit is None:
             swiglu_limit = getattr(layer, "swiglu_limit", None)
 
+        if getattr(layer, "_tpu_fp8_ep", False):
+            out = _moe_experts_fused(
+                x, topk_ids, topk_weights, layer, swiglu_limit
+            )
+            return StandardCombineInput(hidden_states=out)
+
         w13 = layer.w13_weight
         w2 = layer.w2_weight
         s13 = getattr(layer, "w13_weight_scale_inv", None)
@@ -200,6 +263,76 @@ class TpuFp8MoEMethod(FusedMoEMethodBase):
             x, topk_ids, topk_weights, w13, w2, s13, s2, swiglu_limit
         )
         return StandardCombineInput(hidden_states=out)
+
+
+def _moe_bufs(batch: int, topk: int, n_local: int, device):
+    key = (batch, topk, n_local, str(device))
+    bufs = _MOE_BUFS.get(key)
+    if bufs is None:
+        bufs = (
+            torch.empty(n_local, batch, dtype=torch.int32, device=device),
+            torch.empty(topk, batch, dtype=torch.bfloat16, device=device),
+            torch.empty(n_local, batch, dtype=torch.int8, device=device),
+            torch.empty(n_local, batch, topk, dtype=torch.int8, device=device),
+        )
+        _MOE_BUFS[key] = bufs
+    return bufs
+
+
+def _moe_experts_fused(x, topk_ids, topk_weights, layer, swiglu_limit):
+    """Routed experts in one `fused_moe_w8a8_ep` launch over this rank's fp8
+    weights. `topk_ids` are local ids with -1 for experts on other ranks; the
+    kernel matches them against `expert_ids` = 0..n_local-1 and ignores -1."""
+    from sglang.srt.hardware_backend.tpu.dsv4 import profile as _prof
+
+    t0 = _prof.start()
+    flat = x.reshape(-1, x.shape[-1]).contiguous()
+    dev = flat.device
+    x_q, x_s = torch.ops.my_ops.fp8_quant(flat, -1, QUANT_BLOCK, None, None)
+    idx = topk_ids.reshape(flat.shape[0], -1).to(torch.int32).contiguous()
+    wts = topk_weights.reshape(flat.shape[0], -1).to(torch.bfloat16).contiguous()
+    n_local = layer._tpu_gate_w.shape[0]
+    sel_mid, w_mid, gather, mask = _moe_bufs(
+        flat.shape[0], idx.shape[1], n_local, dev
+    )
+    out = torch.zeros(
+        flat.shape[0], flat.shape[1], dtype=torch.bfloat16, device=dev
+    )
+    limit = None if swiglu_limit is None else float(swiglu_limit)
+    torch.ops.my_ops.fused_moe_w8a8_ep(
+        out,
+        x_q,
+        x_s,
+        None,
+        None,
+        layer._tpu_gate_w,
+        layer._tpu_up_w,
+        layer._tpu_down_w,
+        layer._tpu_gate_s,
+        layer._tpu_up_s,
+        layer._tpu_down_s,
+        idx,
+        wts,
+        layer._tpu_expert_ids,
+        None,
+        sel_mid,
+        w_mid,
+        gather,
+        mask,
+        QUANT_BLOCK,
+        n_local,
+        idx.shape[1],
+        True,
+        8,
+        4,
+        None,
+        None,
+        None,
+        False,
+        limit,
+    )
+    _prof.mark("moe_experts", t0)
+    return out.view_as(x)
 
 
 def _expert_bf16(w, s, e):

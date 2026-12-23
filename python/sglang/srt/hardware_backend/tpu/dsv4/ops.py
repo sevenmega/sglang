@@ -20,6 +20,7 @@ from typing import Optional, Tuple
 import torch
 
 _ROPE_TABLE_CACHE: dict = {}
+_DEV_ROPE_TABLE_CACHE: dict = {}
 _DEV_TYPES = ("tpu", "privateuseone")
 
 
@@ -63,17 +64,32 @@ def host_cos_sin(freqs_cis: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return _host_cos_sin(freqs_cis)[:2]
 
 
+def _device_cos_sin(
+    freqs_cis: torch.Tensor, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    key = (id(freqs_cis), freqs_cis._version, freqs_cis.shape, str(device))
+    got = _DEV_ROPE_TABLE_CACHE.get(key)
+    if got is None:
+        cos_h, sin_h = _host_cos_sin(freqs_cis)[:2]
+        got = (cos_h.to(device), sin_h.to(device))
+        _DEV_ROPE_TABLE_CACHE[key] = got
+        if len(_DEV_ROPE_TABLE_CACHE) > 64:
+            for k in list(_DEV_ROPE_TABLE_CACHE)[:32]:
+                _DEV_ROPE_TABLE_CACHE.pop(k, None)
+    return got
+
+
 def rope_tables_for_positions(
     freqs_cis: torch.Tensor, positions: torch.Tensor, device: torch.device
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Gather (cos, sin) fp32 [T, dim//2] for ``positions``, on ``device``."""
-    cos_h, sin_h = _host_cos_sin(freqs_cis)[:2]
-    pos_h = to_host(positions).to(torch.int64)
-    if pos_h.dim() > 1:
-        pos_h = pos_h.reshape(-1)
-    cos = cos_h.index_select(0, pos_h).to(device)
-    sin = sin_h.index_select(0, pos_h).to(device)
-    return cos, sin
+    """Gather (cos, sin) fp32 [T, dim//2] for ``positions``, on ``device``.
+
+    The tables are cached on the device and indexed there, so this does not
+    drain the stream to read positions back to the host.
+    """
+    cos_d, sin_d = _device_cos_sin(freqs_cis, device)
+    pos = positions.to(torch.int32).reshape(-1)
+    return cos_d.index_select(0, pos), sin_d.index_select(0, pos)
 
 
 def apply_rope_tail(
@@ -117,6 +133,71 @@ def apply_rope_tail(
     if nope_dim == 0:
         return out
     return torch.cat([nope, out], dim=-1)
+
+
+_DUP_ROPE_TABLE_CACHE: dict = {}
+
+
+def _dup_rope_tables(
+    freqs_cis: torch.Tensor, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """bf16 [max_pos, 2*(dim//2)] tables with each cos/sin entry duplicated
+    in place ([c0, c0, c1, c1, ...]), the layout `my_ops.rope_interleaved`
+    reads. Shared by all layers using the same (lru-cached) freqs_cis table."""
+    key = (id(freqs_cis), freqs_cis._version, freqs_cis.shape, str(device))
+    got = _DUP_ROPE_TABLE_CACHE.get(key)
+    if got is None:
+        cos_h, sin_h = _host_cos_sin(freqs_cis)[:2]
+        c = (
+            cos_h.repeat_interleave(2, dim=-1)
+            .to(torch.bfloat16)
+            .contiguous()
+            .to(device)
+        )
+        s = (
+            sin_h.repeat_interleave(2, dim=-1)
+            .to(torch.bfloat16)
+            .contiguous()
+            .to(device)
+        )
+        got = (c, s)
+        _DUP_ROPE_TABLE_CACHE[key] = got
+        if len(_DUP_ROPE_TABLE_CACHE) > 16:
+            for k in list(_DUP_ROPE_TABLE_CACHE)[:8]:
+                _DUP_ROPE_TABLE_CACHE.pop(k, None)
+    return got
+
+
+def rope_interleaved_positions(
+    x: torch.Tensor,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    rope_dim: int = 64,
+) -> Optional[torch.Tensor]:
+    """In-place interleaved RoPE on the trailing ``rope_dim`` of 3-D bf16 x
+    through ``my_ops.rope_interleaved``; returns x or None to fall back."""
+    if not (
+        hasattr(torch.ops, "my_ops")
+        and hasattr(torch.ops.my_ops, "rope_interleaved")
+    ):
+        return None
+    if (
+        x.dtype != torch.bfloat16
+        or x.dim() != 3
+        or not x.is_contiguous()
+        or x.device.type not in _DEV_TYPES
+    ):
+        return None
+    c_tab, s_tab = _dup_rope_tables(freqs_cis, x.device)
+    if c_tab.shape[1] != rope_dim:
+        return None
+    pos = positions.to(torch.int32).reshape(-1)
+    if pos.numel() != x.shape[0]:
+        return None
+    cos = c_tab.index_select(0, pos).contiguous()
+    sin = s_tab.index_select(0, pos).contiguous()
+    torch.ops.my_ops.rope_interleaved(x, x, cos, sin)
+    return x
 
 
 def rms_norm(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float) -> torch.Tensor:

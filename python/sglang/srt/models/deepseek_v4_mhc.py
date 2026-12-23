@@ -661,6 +661,116 @@ def _combine(
 
 
 # ---------------------------------------------------------------------------
+# TPU fused mHC (my_ops.mhc_pre_with_norm / my_ops.mhc_post)
+# ---------------------------------------------------------------------------
+
+_TPU_MHC_BUFS = {}
+_TPU_MHC_CONSTS = {}
+_TPU_MHC_BLOCK = 128
+
+
+def _tpu_mhc_bufs(n: int, hidden: int, device: torch.device):
+    key = (n, hidden, str(device))
+    bufs = _TPU_MHC_BUFS.get(key)
+    if bufs is None:
+        bufs = (
+            torch.empty(n, 4, dtype=torch.float32, device=device),
+            torch.empty(n, 4, 4, dtype=torch.float32, device=device),
+            torch.empty(n, hidden, dtype=torch.bfloat16, device=device),
+            torch.empty(n, hidden, dtype=torch.float8_e4m3fn, device=device),
+            torch.empty(n, hidden // _TPU_MHC_BLOCK, dtype=torch.float32, device=device),
+        )
+        _TPU_MHC_BUFS[key] = bufs
+    return bufs
+
+
+def _tpu_mhc_consts(hc_fn, hc_scale, hc_base, device):
+    key = (id(hc_fn), str(device))
+    entry = _TPU_MHC_CONSTS.get(key)
+    if (
+        entry is None
+        or entry[0] is not hc_fn
+        or entry[2] is not hc_scale
+        or entry[4] is not hc_base
+    ):
+        entry = (
+            hc_fn,
+            hc_fn.detach().to(torch.bfloat16).contiguous(),
+            hc_scale,
+            hc_scale.detach().to(torch.float32).contiguous(),
+            hc_base,
+            hc_base.detach().to(torch.float32).contiguous(),
+        )
+        _TPU_MHC_CONSTS[key] = entry
+    return entry[1], entry[3], entry[5]
+
+
+def _tpu_norm_weight_bf16(norm):
+    key = (id(norm.weight), str(norm.weight.device))
+    entry = _TPU_MHC_CONSTS.get(key)
+    if entry is None or entry[0] is not norm.weight:
+        w = norm.weight.detach().to(torch.bfloat16).contiguous()
+        entry = (norm.weight, w)
+        _TPU_MHC_CONSTS[key] = entry
+    return entry[1]
+
+
+def tpu_mhc_pre_with_norm(
+    x: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm,
+    *,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+):
+    """Fused hyper-connection pre-mix + sinkhorn + RMSNorm via my_ops.
+
+    Returns ``(y, post, comb)`` with post-norm ``y``, or None when the shape or
+    device falls outside the kernel's contract. Outputs live in per-(n, hidden)
+    buffers; the caller must consume them before the next pre runs (stream
+    order guarantees that for the single-stream forward).
+    """
+    if x.device.type != "tpu" or x.dtype != torch.bfloat16 or x.dim() != 3:
+        return None
+    n, hc, hidden = x.shape
+    if hc != 4 or hidden > 8192 or hidden % _TPU_MHC_BLOCK != 0:
+        return None
+    op = getattr(torch.ops.my_ops, "mhc_pre_with_norm", None)
+    if op is None or norm is None or norm.weight is None:
+        return None
+    fn, scale, base = _tpu_mhc_consts(hc_fn, hc_scale, hc_base, x.device)
+    norm_w = _tpu_norm_weight_bf16(norm)
+    post, comb, layer, layer_q, layer_s = _tpu_mhc_bufs(n, hidden, x.device)
+    op(
+        post,
+        comb,
+        layer,
+        layer_q,
+        layer_s,
+        x.reshape(n, hc, hidden).contiguous(),
+        fn,
+        scale,
+        base,
+        norm_w,
+        rms_eps,
+        hc_eps,
+        2.0,
+        float(norm.variance_epsilon),
+        sinkhorn_iters,
+        _TPU_MHC_BLOCK,
+    )
+    lead = x.shape[:-2]
+    return (
+        layer.reshape(*lead, hidden),
+        post.reshape(*lead, hc),
+        comb.reshape(*lead, hc, hc),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Step 4 -- rebuild the streams, optionally collapsing the next input too
 # ---------------------------------------------------------------------------
 
@@ -675,6 +785,30 @@ def post(
     """``R'[i] = post[i] * x + sum_j comb[j][i] * R[j]``, by whichever kernel fits."""
     if x.shape[0] == 0:
         return torch.empty((0, cfg.mult, x.shape[-1]), dtype=x.dtype, device=x.device)
+
+    if _is_tpu:
+        op = getattr(torch.ops.my_ops, "mhc_post", None)
+        hidden = residual.shape[-1]
+        if (
+            op is not None
+            and cfg.mult == 4
+            and residual.device.type == "tpu"
+            and x.dtype == torch.bfloat16
+            and residual.dtype == torch.bfloat16
+            and hidden <= 8192
+        ):
+            n = residual.shape[0]
+            out = torch.empty(
+                (n, cfg.mult, hidden), dtype=x.dtype, device=x.device
+            )
+            op(
+                out,
+                x.reshape(n, hidden).contiguous(),
+                residual.reshape(n, cfg.mult, hidden).contiguous(),
+                post_mix.reshape(n, cfg.mult).to(torch.float32).contiguous(),
+                comb.reshape(n, cfg.mult, cfg.mult).to(torch.float32).contiguous(),
+            )
+            return out
 
     if _is_npu:
         if cfg.pre_from_prev:

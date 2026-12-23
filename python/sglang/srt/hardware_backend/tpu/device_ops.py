@@ -141,7 +141,7 @@ def matmul(a, b, *args, **kwargs):
 def linear(input, weight, bias=None):
     if _on_device(input, weight) and weight.dim() == 2 and input.dim() >= 1:
         x = input.reshape(-1, input.shape[-1])
-        out = _mm2d(x, weight.t().contiguous())
+        out = _mm2d(x, weight.t())
         if bias is not None:
             out = out + bias.to(out.dtype)
         return out.reshape(*input.shape[:-1], weight.shape[0])

@@ -1142,6 +1142,14 @@ class MqaAttentionBase(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("wkv", prefix),
             )
+        if _is_tpu:
+            # Keep the fp8 weights + block scales around for the fused
+            # wq_a+wkv+wq_b+norm kernel (fused_wqa_wqb_wkv_norm_forward).
+            if fuse:
+                self.wqkv_a._tpu_keep_fp8 = True
+            else:
+                self.wq_a._tpu_keep_fp8 = True
+                self.wkv._tpu_keep_fp8 = True
         self.q_norm = RMSNorm(self.q_lora_rank, eps=self.eps)
         self.wq_b = ColumnParallelLinear(
             self.q_lora_rank,
@@ -1151,6 +1159,8 @@ class MqaAttentionBase(nn.Module):
             prefix=add_prefix("wq_b", prefix),
             parallel_group="attn_tp",
         )
+        if _is_tpu:
+            self.wq_b._tpu_keep_fp8 = True
         self.kv_norm = RMSNorm(self.head_dim, eps=self.eps)
         self.wo_a = ColumnParallelLinear(
             self.n_heads * self.head_dim // self.n_groups,
@@ -2288,6 +2298,271 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    def _tpu_fused_qkv_weights(self, device: torch.device):
+        cached = getattr(self, "_tpu_qkv_fused", None)
+        if cached is not None:
+            return cached if cached is not False else None
+        if (
+            not self.q_head_norm
+            or not _is_tpu
+            or not hasattr(torch.ops, "my_ops")
+            or not hasattr(torch.ops.my_ops, "fused_wqa_wqb_wkv_norm_forward")
+        ):
+            self._tpu_qkv_fused = False
+            return None
+        linears = (
+            (self.wqkv_a, self.wq_b)
+            if self.fuse_wqa_wkv
+            else (self.wq_a, self.wkv, self.wq_b)
+        )
+        parts = []
+        for lin in linears:
+            w = getattr(lin, "_tpu_fp8_weight", None)
+            sc = getattr(lin, "_tpu_fp8_scale", None)
+            if (
+                w is None
+                or sc is None
+                or w.dtype != torch.float8_e4m3fn
+                or w.dim() != 2
+            ):
+                self._tpu_qkv_fused = False
+                return None
+            parts.append((w.detach().cpu(), sc.detach().cpu()))
+        if self.fuse_wqa_wkv:
+            (qa_w, qa_s), (qb_w, qb_s) = parts
+            kv_w = kv_s = None
+        else:
+            (qa_w, qa_s), (kv_w, kv_s), (qb_w, qb_s) = parts
+        n_rows = self.q_lora_rank + self.head_dim
+        wqb_rows = self.n_local_heads * self.head_dim
+        k = qa_w.shape[1]
+        bs = 128
+        if qb_w.shape != (wqb_rows, self.q_lora_rank):
+            self._tpu_qkv_fused = False
+            return None
+        if self.fuse_wqa_wkv:
+            if qa_w.shape != (n_rows, k) or qa_s.shape != (
+                (n_rows + bs - 1) // bs,
+                (k + bs - 1) // bs,
+            ):
+                self._tpu_qkv_fused = False
+                return None
+            qkv_w = qa_w.contiguous().to(device)
+            qkv_s = qa_s.to(torch.bfloat16).contiguous().to(device)
+        else:
+            if (
+                qa_w.shape[0] != self.q_lora_rank
+                or kv_w.shape[0] != self.head_dim
+                or qa_w.shape[1] != kv_w.shape[1]
+            ):
+                self._tpu_qkv_fused = False
+                return None
+            if (
+                qa_s.shape
+                != ((self.q_lora_rank + bs - 1) // bs, (k + bs - 1) // bs)
+                or kv_s.shape
+                != ((self.head_dim + bs - 1) // bs, (k + bs - 1) // bs)
+            ):
+                self._tpu_qkv_fused = False
+                return None
+            qkv_w = torch.cat([qa_w, kv_w], dim=0).contiguous().to(device)
+            qkv_s = (
+                torch.cat([qa_s, kv_s], dim=0)
+                .to(torch.bfloat16)
+                .contiguous()
+                .to(device)
+            )
+        if qb_s.shape != (
+            (wqb_rows + bs - 1) // bs,
+            (self.q_lora_rank + bs - 1) // bs,
+        ):
+            self._tpu_qkv_fused = False
+            return None
+        qb_w = qb_w.contiguous().to(device)
+        qb_s = qb_s.to(torch.bfloat16).contiguous().to(device)
+        q_norm_w = self.q_norm.weight.detach().to(torch.bfloat16).to(device).contiguous()
+        kv_norm_w = self.kv_norm.weight.detach().to(torch.bfloat16).to(device).contiguous()
+        self._tpu_qkv_fused = (
+            qkv_w,
+            qkv_s,
+            q_norm_w,
+            kv_norm_w,
+            qb_w,
+            qb_s,
+        )
+        return self._tpu_qkv_fused
+
+    def _tpu_indexer_needs_scores(self, attn_backend) -> bool:
+        if self.indexer is None:
+            return False
+        meta = getattr(attn_backend, "forward_metadata", None)
+        if not isinstance(meta, dict) or "segments" not in meta:
+            return True
+        ratio = self.indexer.compressor.ratio
+        index_topk = self.indexer.index_topk
+        return any(
+            max(((p + 1) // ratio for p in seg["positions"]), default=0)
+            > index_topk
+            for seg in meta["segments"]
+        )
+
+    def _tpu_fused_prepare(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        attn_backend,
+    ):
+        """Fused wq_a+wkv+q_norm+wq_b+head_norm+kv_norm, then RoPE + kv store.
+
+        Returns (q, None, q_lora) or None to fall back to the generic path.
+        """
+        if (
+            not _is_tpu
+            or not self.q_head_norm
+            or self.compress_ratio in (1, 2)
+            or is_cp_active(forward_batch)
+            or in_replay_tail_graph()
+            or x.dim() != 2
+            or x.shape[0] == 0
+            or x.dtype != torch.bfloat16
+        ):
+            return None
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_fp8,
+            is_unified_kv_triton,
+        )
+
+        if is_unified_kv_triton() or is_unified_kv_fp8():
+            return None
+        weights = self._tpu_fused_qkv_weights(x.device)
+        if weights is None:
+            return None
+        qkv_w, qkv_s, q_norm_w, kv_norm_w, qb_w, qb_s = weights
+        from sglang.srt.hardware_backend.tpu.dsv4 import ops as tpu_ops
+        from sglang.srt.hardware_backend.tpu.dsv4 import profile as _prof
+
+        _t0 = _prof.start()
+        q_out, kv_out = torch.ops.my_ops.fused_wqa_wqb_wkv_norm_forward(
+            x.contiguous(),
+            qkv_w,
+            qkv_s,
+            q_norm_w,
+            kv_norm_w,
+            qb_w,
+            qb_s,
+            self.q_lora_rank,
+            self.head_dim,
+            self.n_local_heads,
+            128,
+            float(self.eps),
+        )
+        _t0 = _prof.mark("fused_qkv", _t0)
+        q = tpu_ops.rope_interleaved_positions(
+            q_out, self.freqs_cis, positions, self.qk_rope_head_dim
+        )
+        kv = (
+            tpu_ops.rope_interleaved_positions(
+                kv_out.unsqueeze(1),
+                self.freqs_cis,
+                positions,
+                self.qk_rope_head_dim,
+            )
+            .squeeze(1)
+            if q is not None
+            else None
+        )
+        if q is None or kv is None:
+            cos, sin = tpu_ops.rope_tables_for_positions(
+                self.freqs_cis, positions, q_out.device
+            )
+            n_heads = q_out.shape[1]
+            qkv_flat = torch.cat([q_out, kv_out.unsqueeze(1)], dim=1)
+            roped = tpu_ops.apply_rope_tail(
+                qkv_flat, cos, sin, self.qk_rope_head_dim, inplace=False
+            ).to(torch.bfloat16)
+            q = roped[:, :n_heads].contiguous()
+            kv = roped[:, n_heads]
+        _t0 = _prof.mark("q_rope", _t0)
+        swa_loc = attn_backend.get_swa_out_cache_loc(forward_batch)
+        buf = get_token_to_kv_pool().get_swa_raw_buffer(self.layer_id)
+        buf[swa_loc.to(torch.int32)] = kv
+        _prof.mark("kv_store", _t0)
+        q_lora = None
+        if self.indexer is not None and self._tpu_indexer_needs_scores(attn_backend):
+            if self.fuse_wqa_wkv:
+                q_lora, _ = self.wqkv_a(x)
+                q_lora = q_lora[..., : self.q_lora_rank]
+            else:
+                q_lora, _ = self.wq_a(x)
+            q_lora = self.q_norm(q_lora)
+        return q, None, q_lora
+
+    def _forward_prepare_compressors(
+        self,
+        x: torch.Tensor,
+        q_lora: Optional[torch.Tensor],
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        attn_backend,
+    ) -> None:
+        use_cp = is_cp_active(forward_batch)
+        if self.compress_ratio in (1, 2) and (
+            self.compressor is not None or self.indexer is not None
+        ):
+            if _low_ratio_sources_break(attn_backend, forward_batch):
+                bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
+            else:
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=q_lora,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                )
+        else:
+            use_npu_cp_full_metadata = use_cp and _is_npu
+            if self.indexer is not None:
+                if use_npu_cp_full_metadata:
+                    with attn_backend.use_dsv4_cp_full_metadata(forward_batch):
+                        attn_backend.forward_indexer_compressor(
+                            x,
+                            forward_batch,
+                            self.indexer.layer_id,
+                            self.indexer.compressor,
+                        )
+                    self.indexer(
+                        x=x,
+                        q_lora=q_lora,
+                        forward_batch=forward_batch,
+                        attn_backend=attn_backend,
+                        skip_compressor=True,
+                    )
+                else:
+                    self.indexer(
+                        x=x,
+                        q_lora=q_lora,
+                        forward_batch=forward_batch,
+                        attn_backend=attn_backend,
+                        q_lora_quant=None,
+                    )
+            if self.compressor is not None:
+                if use_npu_cp_full_metadata:
+                    with attn_backend.use_dsv4_cp_full_metadata(forward_batch):
+                        attn_backend.forward_core_compressor(
+                            x,
+                            forward_batch,
+                            self.layer_id,
+                            self.compressor,
+                        )
+                else:
+                    attn_backend.forward_core_compressor(
+                        x,
+                        forward_batch,
+                        self.layer_id,
+                        self.compressor,
+                    )
+
     def _forward_prepare(
         self,
         x: torch.Tensor,
@@ -2301,6 +2576,22 @@ class MQALayer(MqaAttentionBase):
         k_rope_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
+        if (
+            _is_tpu
+            and q_out is None
+            and q_rope_out is None
+            and k_nope_out is None
+            and k_rope_out is None
+        ):
+            fused = self._tpu_fused_prepare(
+                x_linear, positions, forward_batch, attn_backend
+            )
+            if fused is not None:
+                q, kv, q_lora = fused
+                self._forward_prepare_compressors(
+                    x, q_lora, positions, forward_batch, attn_backend
+                )
+                return q, kv
         if self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x_linear)
             q_lora = qkv_a[..., : self.q_lora_rank]
@@ -2537,7 +2828,12 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None:
                 q_out.copy_(q)
         else:
+            if _is_tpu:
+                from sglang.srt.hardware_backend.tpu.dsv4 import profile as _prof
+                _t0 = _prof.start()
             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+            if _is_tpu:
+                _t0 = _prof.mark("wq_norm", _t0)
             if _is_hip:
                 q, q_lora, fuse_q_rope = _hip.compute_q_b(
                     self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
@@ -2545,6 +2841,8 @@ class MQALayer(MqaAttentionBase):
             else:
                 q = self._compute_q_b(q_for_wqb, positions, q_out)
                 fuse_q_rope = False
+            if _is_tpu:
+                _t0 = _prof.mark("wq_b", _t0)
             if unified:
                 # unified_kv prefill: keep bf16 kv; the backend writes
                 # the ring AFTER attention (2-source path).
@@ -2610,64 +2908,13 @@ class MQALayer(MqaAttentionBase):
                 )
                 kv = None
 
+        if _is_tpu:
+            _t0 = _prof.mark("kv_store", _t0)
         del qkv_a
 
-        if self.compress_ratio in (1, 2) and (
-            self.compressor is not None or self.indexer is not None
-        ):
-            if _low_ratio_sources_break(attn_backend, forward_batch):
-                bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
-            else:
-                attn_backend.forward_low_ratio_sources(
-                    layer=self,
-                    x=x,
-                    q_lora=q_lora,
-                    positions=positions,
-                    forward_batch=forward_batch,
-                )
-        else:
-            use_npu_cp_full_metadata = use_cp and _is_npu
-            if self.indexer is not None:
-                if use_npu_cp_full_metadata:
-                    with attn_backend.use_dsv4_cp_full_metadata(forward_batch):
-                        attn_backend.forward_indexer_compressor(
-                            x,
-                            forward_batch,
-                            self.indexer.layer_id,
-                            self.indexer.compressor,
-                        )
-                    self.indexer(
-                        x=x,
-                        q_lora=q_lora,
-                        forward_batch=forward_batch,
-                        attn_backend=attn_backend,
-                        skip_compressor=True,
-                    )
-                else:
-                    self.indexer(
-                        x=x,
-                        q_lora=q_lora,
-                        forward_batch=forward_batch,
-                        attn_backend=attn_backend,
-                        q_lora_quant=q_lora_quant,
-                    )
-            if self.compressor is not None:
-                if use_npu_cp_full_metadata:
-                    with attn_backend.use_dsv4_cp_full_metadata(forward_batch):
-                        attn_backend.forward_core_compressor(
-                            x,
-                            forward_batch,
-                            self.layer_id,
-                            self.compressor,
-                        )
-                else:
-                    attn_backend.forward_core_compressor(
-                        x,
-                        forward_batch,
-                        self.layer_id,
-                        self.compressor,
-                    )
-
+        self._forward_prepare_compressors(
+            x, q_lora, positions, forward_batch, attn_backend
+        )
         return q, kv
 
     def _forward_real_rows(
@@ -2902,6 +3149,9 @@ class MQALayer(MqaAttentionBase):
             )
             kv = None
         else:
+            if _is_tpu:
+                from sglang.srt.hardware_backend.tpu.dsv4 import profile as _tprof
+                _tt0 = _tprof.start()
             q, kv = self._forward_prepare(
                 x,
                 positions,
@@ -2913,6 +3163,8 @@ class MQALayer(MqaAttentionBase):
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
             )
+            if _is_tpu:
+                _tt0 = _tprof.mark("attn_prep", _tt0)
 
         if unified_fp8_prefill and is_cp_active(forward_batch):
             # kv is the packed noPE half the fused prefill store left on the kv slot.
@@ -3015,6 +3267,8 @@ class MQALayer(MqaAttentionBase):
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
                 )
             o = o[:, tp_slice, :]
+            if _is_tpu:
+                _tt0 = _tprof.mark("attn_kernel", _tt0)
         o = self._project_wo_a(
             o,
             positions=positions,
@@ -3022,7 +3276,12 @@ class MQALayer(MqaAttentionBase):
             inv_rope=inv_rope,
             wo_a_quant_freqs=wo_a_quant_freqs,
         )
-        return self._project_wo_b(o, defer_all_reduce)
+        if _is_tpu:
+            _tt0 = _tprof.mark("wo_a", _tt0)
+        o = self._project_wo_b(o, defer_all_reduce)
+        if _is_tpu:
+            _tprof.mark("wo_b", _tt0)
+        return o
 
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
         if wo_a_quant_freqs is not None:
@@ -3515,6 +3774,21 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             return x_flat, mixes
 
         shape, dtype = x.size(), x.dtype
+
+        if _is_tpu and norm is not None:
+            fused = mhc.tpu_mhc_pre_with_norm(
+                x,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm,
+                rms_eps=self.rms_norm_eps,
+                hc_eps=self.hc_eps,
+                sinkhorn_iters=self.hc_sinkhorn_iters,
+            )
+            if fused is not None:
+                y, post, comb = fused
+                return y, post, comb, True
 
         if _is_npu:
             return get_mhc_ops().npu_hc_pre(

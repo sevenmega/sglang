@@ -533,6 +533,9 @@ class Envs:
     # per-layer tensor stats) to /tmp/real_dbg.log for diffing against the
     # golden adapter logs. Debug-only; adds device synchronizations.
     SGLANG_DSV4_TPU_DEBUG = EnvBool(False)
+    # Per-section wall-time breakdown (device-synced) for the DSV4 TPU decoder
+    # path, printed once per forward from the last decoder layer.
+    SGLANG_DSV4_TPU_PROFILE = EnvBool(False)
     # Use the tilelang PPL online-softmax flash-attention kernel for the TPU
     # attention backend instead of the per-head 2D-matmul loop. On any error
     # (kernel build/launch) the backend falls back to the torch loop.

@@ -113,7 +113,7 @@ def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             x = x.bfloat16()
         if y.dtype != torch.bfloat16:
             y = y.bfloat16()
-        return torch.mm(x, y.t().contiguous()).float()
+        return torch.mm(x, y.t()).float()
     return torch.mm(x.float(), y.float().t())
 
 

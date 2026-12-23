@@ -263,6 +263,9 @@ class NonCudaDecoderMixin:
 
             dbg = dbg_tensor
             dbg(f"L{self.layer_id}.hs_in", hidden_states)
+        from sglang.srt.hardware_backend.tpu.dsv4 import profile as _prof
+
+        t0 = _prof.start()
 
         fused = None
         if prev_residual is not None and use_fused:
@@ -315,6 +318,7 @@ class NonCudaDecoderMixin:
         else:
             x_quant = None
 
+        t0 = _prof.mark("mhc_pre", t0)
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             hidden_states = self.self_attn(
                 x=hidden_states,
@@ -322,6 +326,7 @@ class NonCudaDecoderMixin:
                 forward_batch=forward_batch,
                 x_quant=x_quant,
             )
+        t0 = _prof.mark("attn", t0)
         if dbg is not None:
             dbg(f"L{self.layer_id}.attn_out_raw", hidden_states)
 
@@ -329,6 +334,7 @@ class NonCudaDecoderMixin:
         residual, hidden_states, post, comb = _prepare_ffn_input(
             self, hidden_states, residual, post, comb, forward_batch
         )
+        t0 = _prof.mark("mhc_postpre", t0)
 
         hidden_states = self._run_moe_ffn_dp_sync(
             hidden_states,
@@ -336,15 +342,19 @@ class NonCudaDecoderMixin:
             input_ids=input_ids,
             input_ids_global=input_ids_global,
         )
+        t0 = _prof.mark("moe", t0)
         if dbg is not None:
             dbg(f"L{self.layer_id}.moe_summed", hidden_states)
 
         if not use_fused:
             hidden_states = self.hc_post(hidden_states, residual, post, comb)
+            t0 = _prof.mark("mhc_post", t0)
+            _prof.dump(f"[dsv4 prof L{self.layer_id}]")
             return hidden_states, None, None, None
 
         # Return the deferred FFN hc_post state; the next layer consumes it with
         # cross-layer fusion, and the final layer is completed in DeepseekV4Model.
+        _prof.dump(f"[dsv4 prof L{self.layer_id}]")
         return hidden_states, residual, post, comb
 
     def _run_moe_ffn_dp_sync(

@@ -237,8 +237,11 @@ from sglang.srt.utils import (
     BumpAllocator,
     LazyValue,
     is_sm90_supported,
+    is_tpu,
     use_intel_amx_backend,
 )
+
+_is_tpu = is_tpu()
 from sglang.srt.utils.custom_op import register_custom_op
 
 if _use_aiter:
@@ -1383,6 +1386,10 @@ class DeepseekV2MoE(nn.Module):
         ):
             return self.forward_cpu(hidden_states)
         defer_shared = not self.experts.moe_runner_config.inplace
+        _tprof = None
+        if _is_tpu:
+            from sglang.srt.hardware_backend.tpu.dsv4 import profile as _tprof
+            _tt0 = _tprof.start()
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
@@ -1405,6 +1412,8 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     pre_quant_input=pre_quant_input,
                 )
+                if _tprof is not None:
+                    _tt0 = _tprof.mark("moe_shared", _tt0)
             # router_logits: (num_tokens, n_experts)
             if _is_hip:
                 router_logits, router_logits_partials = _hip_moe.forward_gate(
@@ -1471,6 +1480,8 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        if _tprof is not None:
+            _tt0 = _tprof.mark("moe_gate", _tt0)
         if pre_quant_input is not None:
             final_hidden_states = self.experts(
                 hidden_states,
@@ -1482,6 +1493,8 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 topk_output,
             )
+        if _tprof is not None:
+            _tt0 = _tprof.mark("moe_routed", _tt0)
         if (
             not _is_cuda
             and not _is_musa
@@ -1502,6 +1515,8 @@ class DeepseekV2MoE(nn.Module):
                 gemm_output_zero_allocator,
                 pre_quant_input=pre_quant_input,
             )
+            if _tprof is not None:
+                _tprof.mark("moe_shared", _tt0)
 
         if return_moe_output or leave_output_sum:
             return MoEOutput(
