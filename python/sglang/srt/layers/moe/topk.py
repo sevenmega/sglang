@@ -1071,13 +1071,21 @@ _TPU_ROUTER_BIAS_CACHE: dict = {}
 
 
 def _tpu_router_bias_bf16(bias: torch.Tensor):
-    key = (id(bias), bias._version, str(bias.device), tuple(bias.shape))
+    return _tpu_router_bias(bias, torch.bfloat16)
+
+
+def _tpu_router_bias_f32(bias: torch.Tensor):
+    return _tpu_router_bias(bias, torch.float32)
+
+
+def _tpu_router_bias(bias: torch.Tensor, dtype: torch.dtype):
+    key = (id(bias), bias._version, str(bias.device), tuple(bias.shape), dtype)
     got = _TPU_ROUTER_BIAS_CACHE.get(key)
     if got is not None:
         return got[0]
     if bias.dim() != 1:
         return None
-    out = bias.detach().to(torch.bfloat16).reshape(1, 1, 1, -1).contiguous()
+    out = bias.detach().to(dtype).reshape(1, 1, 1, -1).contiguous()
     _TPU_ROUTER_BIAS_CACHE[key] = (out, bias)
     if len(_TPU_ROUTER_BIAS_CACHE) > 64:
         for k in list(_TPU_ROUTER_BIAS_CACHE)[:32]:
@@ -1111,6 +1119,34 @@ def fused_topk_torch_native(
 
     if correction_bias is not None:
         n_routed_experts = gating_output.shape[-1]
+        if (
+            scoring_func == "sqrtsoftplus"
+            and renormalize
+            and gating_output.device.type in ("tpu", "privateuseone")
+            and gating_output.dtype == torch.bfloat16
+            and correction_bias.dtype in (torch.bfloat16, torch.float32)
+            and n_routed_experts <= 65535
+            and hasattr(torch.ops, "my_ops")
+            and hasattr(torch.ops.my_ops, "route_tokens_to_experts_forward")
+        ):
+            bias4 = _tpu_router_bias_f32(correction_bias)
+            if bias4 is not None:
+                M = gating_output.shape[0]
+                x4 = gating_output.reshape(1, M, 1, n_routed_experts).contiguous()
+                # Kernel writes uint32 expert ids; positive ids are bit-identical
+                # in an int32 buffer and avoid a device cast.
+                idx4 = torch.empty(
+                    (1, M, 1, topk), dtype=torch.int32, device=gating_output.device
+                )
+                w4 = torch.empty(
+                    (1, M, 1, topk),
+                    dtype=torch.bfloat16,
+                    device=gating_output.device,
+                )
+                torch.ops.my_ops.route_tokens_to_experts_forward(
+                    x4, bias4, idx4, w4, topk, 64, 2, None, None
+                )
+                return w4.reshape(M, topk).to(torch.float32), idx4.reshape(M, topk)
         if (
             scoring_func == "sqrtsoftplus"
             and renormalize
