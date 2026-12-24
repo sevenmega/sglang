@@ -166,18 +166,25 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         meta = dict(segments=segments, rows=rows_meta)
         if mode.is_decode():
             meta["mqa_decode"] = self._build_mqa_decode_inputs(
-                segments, rows_meta, sw
+                segments,
+                rows_meta,
+                sw,
+                positions=positions,
+                req_slots=forward_batch.req_pool_indices,
             )
         else:
             meta["mqa_decode"] = None
         return meta
 
-    def _build_mqa_decode_inputs(self, segments, rows_meta, sw):
+    def _build_mqa_decode_inputs(
+        self, segments, rows_meta, sw, positions=None, req_slots=None
+    ):
         """Layer-independent index tensors for `my_ops.mqa_single_attention`.
 
         Built once per forward and reused by every layer: the window slots
         (`req_to_token`-derived) and compressed-entry slots depend only on the
-        request positions, not on the layer.
+        request positions, not on the layer. Everything is computed on device
+        from the request position table so the step pays no host readbacks.
         """
         if sw != 128:
             return None
@@ -186,51 +193,61 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         T = sum(len(seg["rows"]) for seg in segments)
         if any(seg["rows"] != [i] for i, seg in enumerate(segments)):
             return None
+        pos_list = [int(seg["positions"][0]) for seg in segments]
+        if any(p < 0 for p in pos_list):
+            return None
+        csa_w = max(((p + 1) // 4 for p in pos_list), default=0)
+        hca_w = max(((p + 1) // 128 for p in pos_list), default=0)
+        if csa_w > 512 or hca_w > 512:
+            return None
         dev = self.device
-        win_host = []
-        save_host = []
-        csa_host = []
-        hca_host = []
-        for seg in segments:
-            r = seg["rows"][0]
-            rm = rows_meta[r]
-            swa = tpu_ops.to_host(rm["swa_loc"]).to(torch.int64).tolist()
-            if len(swa) > sw or not swa:
-                return None
-            win_host.append([-1] * (sw - len(swa)) + swa[::-1])
-            save_host.append(int(swa[0]))
-            csa = tpu_ops.to_host(rm["csa_slots"]).to(torch.int64).tolist()
-            if len(csa) > 512:
-                return None
-            csa_host.append(csa)
-            hca = (
-                tpu_ops.to_host(rm["hca_slots"]).to(torch.int64).tolist()
-                if rm["hca_slots"] is not None
-                else []
+        if positions is None:
+            positions = torch.tensor(pos_list, dtype=torch.int64, device=dev)
+        if req_slots is None:
+            req_slots = torch.tensor(
+                [int(seg["req_slot"]) for seg in segments],
+                dtype=torch.int64,
+                device=dev,
             )
-            if len(hca) > 512:
-                return None
-            hca_host.append(hca)
+        positions = positions.to(torch.int64).to(dev)
+        req_slots = req_slots.to(torch.int64).to(dev)
+        req_to_token = self.req_to_token_pool.req_to_token
+        cols = req_to_token.shape[1]
+        req_flat = req_to_token.reshape(-1)
+        mapping = self.token_to_kv_pool.full_to_swa_index_mapping
 
-        def pad_rows(lists):
-            width = max((len(x) for x in lists), default=0)
+        j = torch.arange(sw, dtype=torch.int32, device=dev).to(torch.int64)
+        pos_mat = positions[:, None] + j[None, :] - (sw - 1)
+        valid = pos_mat >= 0
+        safe_pos = torch.where(valid, pos_mat, torch.zeros_like(pos_mat))
+        safe_pos = safe_pos.clamp(max=cols - 1)
+        req_mat = req_slots[:, None].expand(T, sw)
+        full = req_flat[req_mat * cols + safe_pos]
+        if mapping is not None:
+            full = mapping[full.long()]
+        win_idx = torch.where(valid, full, torch.full_like(full, -1)).to(torch.int32)
+        lens = (positions + 1).clamp(max=sw).to(torch.int32)
+        save = win_idx[:, -1].contiguous()
+
+        def tier_idx(ratio, width):
             if width == 0:
-                return None, 0
-            rows = []
-            for lst in lists:
-                rows.append([-1] * (width - len(lst)) + lst)
-            return (
-                torch.tensor(rows, dtype=torch.int32, device=dev),
-                width,
+                return None
+            thr = (positions + 1) // ratio
+            b = (
+                torch.arange(width, dtype=torch.int32, device=dev).to(torch.int64)[None, :]
+                - (width - thr)[:, None]
+            )
+            ok = (b >= 0) & (b < thr[:, None])
+            bp = torch.where(ok, b, torch.zeros_like(b))
+            lp = (bp * ratio + (ratio - 1)).clamp(max=cols - 1)
+            rq = req_slots[:, None].expand(T, width)
+            fl = req_flat[rq * cols + lp]
+            return torch.where(ok, fl // ratio, torch.full_like(fl, -1)).to(
+                torch.int32
             )
 
-        win_idx = torch.tensor(win_host, dtype=torch.int32, device=dev)
-        save = torch.tensor(save_host, dtype=torch.int32, device=dev)
-        csa_idx, csa_w = pad_rows(csa_host)
-        hca_idx, hca_w = pad_rows(hca_host)
-        lens = torch.tensor(
-            [sw - row.count(-1) for row in win_host], dtype=torch.int32, device=dev
-        )
+        csa_idx = tier_idx(4, csa_w)
+        hca_idx = tier_idx(128, hca_w)
         total = torch.tensor([T], dtype=torch.int32, device=dev)
         return dict(
             win_idx=win_idx,
@@ -990,10 +1007,6 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         meta = self.forward_metadata or self._build_rows(forward_batch)
         segments = meta["segments"]
         layer_id = c4_indexer.layer_id
-        if not skip_compressor:
-            self.forward_indexer_compressor(
-                x, forward_batch, layer_id, c4_indexer.compressor
-            )
         ratio = c4_indexer.compressor.ratio
         index_topk = c4_indexer.index_topk
         meta_rows = meta["rows"]
@@ -1003,6 +1016,15 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             max(((p + 1) // ratio for p in seg["positions"]), default=0) > index_topk
             for seg in segments
         )
+        # Compressor writes into the persistent indexer pool, which later steps
+        # read once selection truncates; only skip when the whole model context
+        # fits in index_topk blocks so truncation can never happen.
+        if not skip_compressor and not (
+            not needs_scores and self.max_context_len // ratio <= index_topk
+        ):
+            self.forward_indexer_compressor(
+                x, forward_batch, layer_id, c4_indexer.compressor
+            )
         if not needs_scores:
             # Causal: every closed block is selected, so neither the scores
             # nor the indexer query projection are needed at all.
