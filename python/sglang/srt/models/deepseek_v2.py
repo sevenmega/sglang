@@ -359,6 +359,29 @@ class DeepseekV2MLP(nn.Module):
         if self.is_replicated and x.shape[0] == 0:
             return x
 
+        tpu_gate_w = getattr(self.gate_up_proj, "_tpu_mlp_gate_w", None)
+        if tpu_gate_w is not None:
+            flat = x.reshape(-1, x.shape[-1]).contiguous()
+            if gateup_pre_quant is not None:
+                x_q, x_s = gateup_pre_quant
+            else:
+                x_q, x_s = torch.ops.my_ops.fp8_quant(flat, -1, 128, None, None)
+            out = torch.empty(flat.shape, dtype=torch.bfloat16, device=flat.device)
+            torch.ops.my_ops.mlp_w8a8(
+                out,
+                x_q,
+                x_s,
+                tpu_gate_w,
+                self.gate_up_proj._tpu_mlp_up_w,
+                self.down_proj._tpu_mlp_down_w,
+                self.gate_up_proj._tpu_mlp_gate_s,
+                self.gate_up_proj._tpu_mlp_up_s,
+                self.down_proj._tpu_mlp_down_s,
+                128,
+                None if self.swiglu_limit is None else float(self.swiglu_limit),
+            )
+            return out.view_as(x)
+
         if (
             getattr(self, "_enable_nvfp4_gemm_swiglu_fusion", False)
             and self.swiglu_limit is None
@@ -945,6 +968,11 @@ class DeepseekV2MoE(nn.Module):
                 self.shared_experts._enable_nvfp4_gemm_swiglu_fusion = True
                 self.shared_experts.down_proj._accepts_prequantized_fp4 = True
             self._shared_expert_tp1 = _shared_expert_use_tp1
+            if _is_tpu:
+                # Tagged before weight load so TpuFp8LinearMethod keeps the
+                # fp8 weights transposed for `mlp_w8a8` instead of dequantizing.
+                self.shared_experts.gate_up_proj._tpu_fp8_mlp = "gate_up"
+                self.shared_experts.down_proj._tpu_fp8_mlp = "down"
             is_packed_weight = (
                 hasattr(self.shared_experts.gate_up_proj.quant_method, "quant_config")
                 and self.shared_experts.gate_up_proj.quant_method.quant_config.get_name()
@@ -1844,7 +1872,7 @@ class DeepseekV2MoE(nn.Module):
         if self._moe_quant_once is None:
             self._moe_quant_once, reason = self._compute_moe_quant_once_enabled()
             global _moe_quant_once_logged
-            if envs.SGLANG_OPT_MOE_QUANT_ONCE.get() and not _moe_quant_once_logged:
+            if (envs.SGLANG_OPT_MOE_QUANT_ONCE.get() or _is_tpu) and not _moe_quant_once_logged:
                 _moe_quant_once_logged = True
                 logger.info(
                     "SGLANG_OPT_MOE_QUANT_ONCE: %s (layer %s)",
@@ -1862,6 +1890,8 @@ class DeepseekV2MoE(nn.Module):
             deepgemm_w8a8_block_fp8_linear_with_fallback,
         )
 
+        if _is_tpu:
+            return self._compute_moe_quant_once_tpu_enabled()
         if not envs.SGLANG_OPT_MOE_QUANT_ONCE.get():
             return False, "env off"
         if not _is_cuda:
@@ -1920,6 +1950,31 @@ class DeepseekV2MoE(nn.Module):
             return False, "static w13 input scale"
         return True, "ok"
 
+    def _compute_moe_quant_once_tpu_enabled(self) -> Tuple[bool, str]:
+        """TPU: quantize the MoE input once with `my_ops.fp8_quant` and feed
+        the same `(q, scale)` to `fused_moe_w8a8_ep` and the shared expert's
+        `mlp_w8a8`."""
+        from sglang.srt.hardware_backend.tpu.quantization import TpuFp8MoEMethod
+
+        if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
+            return False, "a2a MoE or SBO shared-expert fusion"
+        if self.num_fused_shared_experts != 0 or self.shared_experts is None:
+            return False, "no separate shared experts"
+        if getattr(self.shared_experts.gate_up_proj, "_tpu_mlp_gate_w", None) is None:
+            return False, "shared experts not running mlp_w8a8"
+        if getattr(self.shared_experts.down_proj, "_tpu_mlp_down_w", None) is None:
+            return False, "shared experts not running mlp_w8a8"
+        experts = self.experts
+        if not isinstance(experts, FusedMoE):
+            return False, "experts not FusedMoE"
+        if not isinstance(experts.quant_method, TpuFp8MoEMethod):
+            return False, "experts quant method not TpuFp8MoEMethod"
+        if not getattr(experts, "_tpu_fp8_ep", False):
+            return False, "routed experts not on fused_moe_w8a8_ep"
+        if experts.moe_runner_config.apply_router_weight_on_input:
+            return False, "apply_router_weight_on_input"
+        return True, "ok"
+
     def _maybe_quant_moe_input_once(
         self, hidden_states: torch.Tensor
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
@@ -1930,6 +1985,9 @@ class DeepseekV2MoE(nn.Module):
             return None
         if not self._moe_quant_once_enabled():
             return None
+        if _is_tpu:
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
+            return torch.ops.my_ops.fp8_quant(flat, -1, 128, None, None)
         if is_in_tc_piecewise_cuda_graph():
             # The piecewise MoE op quantizes internally; a pre-quant here
             # would be dead work.

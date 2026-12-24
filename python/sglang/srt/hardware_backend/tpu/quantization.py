@@ -99,9 +99,71 @@ class TpuFp8LinearMethod(LinearMethodBase):
             **extra_weight_attrs,
         )
 
+    def _process_fp8_mlp_weight(
+        self, layer: torch.nn.Module, weight: torch.Tensor, scale: torch.Tensor
+    ) -> bool:
+        """Transpose a shared-expert linear's fp8 weight + block scales into
+        the layout `mlp_w8a8` reads (``[K, N]`` weight, ``[K/128, N/128]``
+        scale), or return False when the shapes are not block-128."""
+        kind = layer._tpu_fp8_mlp
+        if (
+            weight.dim() != 2
+            or weight.shape[0] % QUANT_BLOCK
+            or weight.shape[1] % QUANT_BLOCK
+            or scale.shape
+            != (weight.shape[0] // QUANT_BLOCK, weight.shape[1] // QUANT_BLOCK)
+        ):
+            return False
+        n, k = weight.shape
+        if kind == "gate_up" and n % (2 * QUANT_BLOCK):
+            return False
+        if weight.device.type in ("tpu", "privateuseone"):
+            torch.tpu.synchronize()
+        if kind == "gate_up":
+            inter = n // 2
+            sb = inter // QUANT_BLOCK
+            layer.register_buffer(
+                "_tpu_mlp_gate_w", weight[:inter].transpose(0, 1).contiguous(), persistent=False
+            )
+            layer.register_buffer(
+                "_tpu_mlp_up_w", weight[inter:].transpose(0, 1).contiguous(), persistent=False
+            )
+            layer.register_buffer(
+                "_tpu_mlp_gate_s", scale[:sb].transpose(0, 1).contiguous().float(), persistent=False
+            )
+            layer.register_buffer(
+                "_tpu_mlp_up_s", scale[sb:].transpose(0, 1).contiguous().float(), persistent=False
+            )
+        else:
+            layer.register_buffer(
+                "_tpu_mlp_down_w", weight.transpose(0, 1).contiguous(), persistent=False
+            )
+            layer.register_buffer(
+                "_tpu_mlp_down_s", scale.transpose(0, 1).contiguous().float(), persistent=False
+            )
+        return True
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight = layer.weight
         scale = getattr(layer, "weight_scale_inv", None)
+        if getattr(layer, "_tpu_fp8_mlp", None) is not None:
+            if (
+                weight.dtype == torch.float8_e4m3fn
+                and scale is not None
+                and self.block_quant
+                and tuple(self.weight_block_size) == (QUANT_BLOCK, QUANT_BLOCK)
+                and self._process_fp8_mlp_weight(layer, weight.data, scale.data)
+            ):
+                # Drop the checkpoint-layout copy; `mlp_w8a8` reads the
+                # transposed fp8 buffers directly.
+                weight.data = torch.empty(0, dtype=weight.dtype, device=weight.device)
+                for attr in ("weight_scale_inv", "weight_scale", "input_scale"):
+                    if hasattr(layer, attr):
+                        try:
+                            setattr(layer, attr, None)
+                        except Exception:
+                            pass
+                return
         if weight.dtype == torch.float8_e4m3fn:
             if scale is not None:
                 if getattr(layer, "_tpu_keep_fp8", False):
@@ -249,8 +311,13 @@ class TpuFp8MoEMethod(FusedMoEMethodBase):
             swiglu_limit = getattr(layer, "swiglu_limit", None)
 
         if getattr(layer, "_tpu_fp8_ep", False):
+            pre_quant = (
+                dispatch_output.hidden_states_pre_quant
+                if dispatch_output.format.is_standard()
+                else None
+            )
             out = _moe_experts_fused(
-                x, topk_ids, topk_weights, layer, swiglu_limit
+                x, topk_ids, topk_weights, layer, swiglu_limit, pre_quant=pre_quant
             )
             return StandardCombineInput(hidden_states=out)
 
@@ -279,16 +346,21 @@ def _moe_bufs(batch: int, topk: int, n_local: int, device):
     return bufs
 
 
-def _moe_experts_fused(x, topk_ids, topk_weights, layer, swiglu_limit):
+def _moe_experts_fused(x, topk_ids, topk_weights, layer, swiglu_limit, pre_quant=None):
     """Routed experts in one `fused_moe_w8a8_ep` launch over this rank's fp8
     weights. `topk_ids` are local ids with -1 for experts on other ranks; the
-    kernel matches them against `expert_ids` = 0..n_local-1 and ignores -1."""
+    kernel matches them against `expert_ids` = 0..n_local-1 and ignores -1.
+    `pre_quant` is the caller's shared `(q, scale)` of `x`, reused instead of
+    quantizing again."""
     from sglang.srt.hardware_backend.tpu.dsv4 import profile as _prof
 
     t0 = _prof.start()
     flat = x.reshape(-1, x.shape[-1]).contiguous()
     dev = flat.device
-    x_q, x_s = torch.ops.my_ops.fp8_quant(flat, -1, QUANT_BLOCK, None, None)
+    if pre_quant is None:
+        x_q, x_s = torch.ops.my_ops.fp8_quant(flat, -1, QUANT_BLOCK, None, None)
+    else:
+        x_q, x_s = pre_quant
     idx = topk_ids.reshape(flat.shape[0], -1).to(torch.int32).contiguous()
     wts = topk_weights.reshape(flat.shape[0], -1).to(torch.bfloat16).contiguous()
     n_local = layer._tpu_gate_w.shape[0]
