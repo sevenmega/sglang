@@ -3513,15 +3513,22 @@ class MQALayer(MqaAttentionBase):
                 wo_a_weight = getattr(self.wo_a, "weight", None)
                 if wo_a_weight is not None:
                     if (
-                        _NPU_BF16_WO_A_GEMM
-                        and forward_batch.forward_mode.is_decode()
+                        (
+                            _is_tpu
+                            or (
+                                _NPU_BF16_WO_A_GEMM
+                                and forward_batch.forward_mode.is_decode()
+                            )
+                        )
                         and self.n_local_groups == 1
                         and o.dtype == wo_a_weight.dtype == torch.bfloat16
                         and wo_a_weight.is_contiguous()
                     ):
                         # One local group needs no grouped contraction; linear
                         # avoids materializing a transpose of the BF16 weight.
-                        o = F.linear(o, wo_a_weight)
+                        o = F.linear(
+                            o.reshape(-1, o.shape[-1]), wo_a_weight
+                        ).reshape(*o.shape[:-1], self.o_lora_rank)
                     else:
                         wo_a = wo_a_weight.view(
                             self.n_local_groups, self.o_lora_rank, -1
