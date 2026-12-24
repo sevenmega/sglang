@@ -29,6 +29,8 @@ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 logger = logging.getLogger(__name__)
 
 _DEV_TYPES = ("tpu", "privateuseone")
+_FUSED_COMP_SBS = 16
+_FUSED_COMP_MIN_CAP = 8
 
 
 class Dsv4TpuAttnBackend(AttentionBackend):
@@ -53,6 +55,8 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         self._forward_rows: Optional[dict] = None
         # (id(freqs_cis), version, device) -> (rows, cos_tab, sin_tab) bf16 dup tables
         self._win_tables: Dict[tuple, tuple] = {}
+        # (layer_id, name) -> fused decode-compressor device state
+        self._fused_comp: Dict[tuple, dict] = {}
 
     # ---- attention backend interface ----
 
@@ -739,6 +743,523 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         self._win_tables[key] = (rows, c, s)
         return c, s
 
+    def _fused_comp_weights(self, compressor, ratio: int, coff: int, head_dim: int, dev):
+        """Device args for compressor_decode_fused, cached on the module."""
+        weight = compressor.wkv_gate.weight.detach()
+        ape_src = compressor.ape.detach()
+        norm_w = compressor.norm.weight.detach()
+        converted = bool(getattr(compressor, "ape_converted", False))
+        key = (
+            str(dev),
+            weight.data_ptr(),
+            weight._version,
+            ape_src.data_ptr(),
+            ape_src._version,
+            norm_w.data_ptr(),
+            norm_w._version,
+            converted,
+        )
+        cached = getattr(compressor, "_tpu_fused_args", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        rows = coff * head_dim
+        if tuple(weight.shape) != (2 * rows, compressor.dim):
+            return None
+        if weight.dtype != torch.bfloat16 or weight.device.type not in _DEV_TYPES:
+            return None
+        if norm_w.numel() != head_dim:
+            return None
+        if coff == 2:
+            if converted:
+                b2 = ape_src.reshape(-1, head_dim)
+                if b2.shape[0] < 2 * ratio:
+                    return None
+                ape_f = torch.cat([b2[:ratio], b2[ratio : 2 * ratio]], dim=-1)
+            else:
+                if ape_src.numel() != ratio * 2 * head_dim:
+                    return None
+                ape_f = ape_src.reshape(ratio, 2 * head_dim)
+        else:
+            if ape_src.numel() != ratio * head_dim:
+                return None
+            ape_f = ape_src.reshape(ratio, head_dim)
+        wkv_w = weight[:rows].contiguous()
+        wgate_w = weight[rows : 2 * rows].contiguous()
+        ape_d = ape_f.to(device=dev, dtype=torch.float32).contiguous()
+        gamma_d = norm_w.to(device=dev, dtype=torch.bfloat16).contiguous()
+        args = (wkv_w, wgate_w, ape_d, gamma_d)
+        # Keep the sources alive so data_ptr() cannot be recycled.
+        compressor._tpu_fused_args = (key, args, weight, ape_src, norm_w)
+        return args
+
+    def _fused_ensure_capacity(self, fstate, need: int, dev) -> None:
+        cap = fstate["capacity"]
+        if need <= cap:
+            return
+        new_cap = max(_FUSED_COMP_MIN_CAP, cap)
+        while new_cap < need:
+            new_cap *= 2
+        head_dim = fstate["head_dim"]
+        old = fstate["state"]
+        new = torch.zeros(
+            new_cap * fstate["window_blocks"] * fstate["sbs"],
+            2 * fstate["coff"] * head_dim,
+            dtype=torch.float32,
+            device=dev,
+        )
+        if old.shape[0] > 0:
+            new[: old.shape[0]] = old
+        fstate["state"] = new
+        fstate["capacity"] = new_cap
+        fstate["scratch_idx"] = torch.zeros(
+            new_cap, 1, dtype=torch.int32, device=dev
+        )
+        fstate["scratch_len"] = torch.zeros(
+            new_cap, dtype=torch.int32, device=dev
+        )
+
+    def _fused_step_inputs(self, meta, forward_batch, segments, dev) -> dict:
+        """Per-forward device inputs shared across layers (positions, dst
+        block table, RoPE tables)."""
+        fmeta = meta.get("fused")
+        if fmeta is not None:
+            return fmeta
+        batch = len(segments)
+        pos = forward_batch.positions
+        if pos is None:
+            pos = torch.tensor(
+                [seg["positions"][0] for seg in segments], dtype=torch.int64
+            )
+        pos32 = pos.to(device=dev, dtype=torch.int32).reshape(-1).contiguous()
+        ones = torch.ones(batch, dtype=torch.int32, device=dev)
+        req_to_token = self.req_to_token_pool.req_to_token
+        cols = req_to_token.shape[1]
+        page_size = self.page_size
+        max_dst_blocks = (cols + page_size - 1) // page_size
+        req_slots_t = torch.tensor(
+            [seg["req_slot"] for seg in segments], dtype=torch.int64, device=dev
+        )
+        j = torch.arange(max_dst_blocks, dtype=torch.int64, device=dev)
+        req_flat = req_to_token.reshape(-1)
+        full = req_flat[
+            req_slots_t[:, None] * cols + (j * page_size)[None, :]
+        ]
+        dbt = (full // page_size).to(torch.int32).contiguous()
+        fmeta = dict(
+            pos32=pos32,
+            ones=ones,
+            dbt=dbt,
+            max_dst_blocks=max_dst_blocks,
+            rope={},
+        )
+        meta["fused"] = fmeta
+        return fmeta
+
+    def _fused_rope_tables(self, fmeta, compressor, ratio: int, dev):
+        freqs = compressor.freqs_cis
+        key = (ratio, id(freqs), freqs._version)
+        ent = fmeta["rope"].get(key)
+        if ent is None:
+            pos32 = fmeta["pos32"]
+            comp_pos = (pos32 // ratio) * ratio
+            cos_t, sin_t = tpu_ops.tiled_rope_tables_for_positions(
+                freqs, comp_pos, dev, torch.bfloat16
+            )
+            ent = (sin_t, cos_t)
+            fmeta["rope"][key] = ent
+        return ent
+
+    def _fused_seed_slot(
+        self, fstate, row: int, req_slot: int, P: int, st: dict, sbt_d, ape_d
+    ) -> bool:
+        """Populate the fused state rows for a request entering the fused path
+        at position P from its host compressor state."""
+        ratio = fstate["ratio"]
+        coff = fstate["coff"]
+        head_dim = fstate["head_dim"]
+        sbs = fstate["sbs"]
+        max_sb = sbt_d.shape[1]
+        dev = fstate["state"].device
+        state_flat = fstate["state"].view(-1, head_dim)
+        sbt_row = sbt_d[row]
+        # Host state lives on the device; bring the pieces to the CPU for the
+        # per-token arithmetic and move only the final rows back.
+        prior_kv = st["prior_kv"]
+        prior_gate = st["prior_gate"]
+        if prior_kv is not None:
+            if prior_gate is None:
+                return False
+            prior_kv = prior_kv.detach().cpu().reshape(-1, head_dim)
+            prior_gate = prior_gate.detach().cpu().reshape(-1, head_dim)
+            if prior_kv.shape[0] != ratio or prior_gate.shape[0] != ratio:
+                return False
+        buf_kv = st["buf_kv"]
+        buf_gate = st["buf_gate"]
+        if buf_kv is not None:
+            buf_kv = buf_kv.detach().cpu()
+            buf_gate = buf_gate.detach().cpu()
+        buf_start = st["buf_start"]
+        buf_len = 0 if buf_kv is None else buf_kv.shape[0]
+        if buf_len > 0 and buf_start + buf_len != P:
+            return False
+        ape_cpu = ape_d.cpu()
+
+        def state_slots(positions):
+            pos_t = torch.tensor(positions, dtype=torch.int32, device=dev)
+            wblk = (pos_t // sbs).to(torch.int32)
+            woff = (pos_t % sbs).to(torch.int32)
+            blk = sbt_row.index_select(0, wblk).to(torch.int64)
+            return (blk * sbs + woff.to(torch.int64)).to(torch.int64)
+
+        def write(positions, chan_vals):
+            if not positions:
+                return
+            slots = state_slots(positions)
+            for c, vals in chan_vals:
+                idx = (slots * (2 * coff) + c).to(torch.int32)
+                state_flat[idx] = vals.to(device=dev, dtype=torch.float32)
+
+        if ratio == 4:
+            # Older window group [B-7..B-4]: Ca only (gate already biased).
+            if prior_kv is not None:
+                # Older window group of the next closing window at boundary B.
+                B = ((P + ratio) // ratio) * ratio - 1
+                prior_pos = [B - 2 * ratio + 1 + i for i in range(ratio)]
+                keep = [i for i, p in enumerate(prior_pos) if p >= 0]
+                if keep:
+                    write(
+                        [prior_pos[i] for i in keep],
+                        [
+                            (0, prior_kv[keep]),
+                            (2, prior_gate[keep]),
+                        ],
+                    )
+            if buf_len > 0:
+                pos_list = list(range(buf_start, P))
+                if buf_kv.shape[1] != 2 * head_dim:
+                    return False
+                p_t = torch.tensor(pos_list, dtype=torch.long)
+                ape_r = ape_cpu[p_t % ratio]
+                gate_ca = buf_gate[:, :head_dim].float() + ape_r[:, :head_dim]
+                gate_cb = buf_gate[:, head_dim:].float() + ape_r[:, head_dim:]
+                write(
+                    pos_list,
+                    [
+                        (0, buf_kv[:, :head_dim]),
+                        (1, buf_kv[:, head_dim:]),
+                        (2, gate_ca),
+                        (3, gate_cb),
+                    ],
+                )
+        else:
+            if buf_len > 0:
+                pos_list = list(range(buf_start, P))
+                if buf_kv.shape[1] != head_dim:
+                    return False
+                p_t = torch.tensor(pos_list, dtype=torch.long)
+                ape_r = ape_cpu[p_t % ratio]
+                gate = buf_gate.float() + ape_r
+                write(
+                    pos_list,
+                    [
+                        (0, buf_kv),
+                        (1, gate),
+                    ],
+                )
+        return True
+
+    def _try_compress_decode_fused(
+        self,
+        compressor,
+        x: torch.Tensor,
+        forward_batch,
+        meta: dict,
+        layer_id: int,
+        name: str,
+    ) -> bool:
+        """One-launch compressor_decode_fused for pure decode steps."""
+        if not forward_batch.forward_mode.is_decode():
+            return False
+        if not hasattr(torch.ops, "my_ops") or not hasattr(
+            torch.ops.my_ops, "compressor_decode_fused"
+        ):
+            return False
+        dev = x.device
+        if x.dtype != torch.bfloat16 or dev.type not in _DEV_TYPES:
+            return False
+        segments = meta["segments"]
+        batch = len(segments)
+        if batch == 0 or x.shape[0] != batch:
+            return False
+        ratio = compressor.ratio
+        overlap = bool(compressor.overlap)
+        coff = 1 + int(overlap)
+        head_dim = compressor.head_dim
+        if ratio not in (4, 128) or coff not in (1, 2) or head_dim not in (512, 128):
+            return False
+        page_size = self.page_size
+        if page_size % ratio != 0:
+            return False
+        req_to_token = self.req_to_token_pool.req_to_token
+        cols = req_to_token.shape[1]
+        req_slots = []
+        positions = []
+        for seg in segments:
+            rows = seg["rows"]
+            seg_pos = seg["positions"]
+            if len(rows) != 1 or len(seg_pos) != 1:
+                return False
+            p = int(seg_pos[0])
+            if p < 0 or p >= cols:
+                return False
+            req_slots.append(int(seg["req_slot"]))
+            positions.append(p)
+        if name == "indexer":
+            out_pool = self.token_to_kv_pool.get_index_k_buffer_tpu(layer_id)
+        else:
+            out_pool = self.token_to_kv_pool.get_extra_key_buffer_tpu(layer_id)
+        if (
+            out_pool is None
+            or out_pool.shape[1] != head_dim
+            or out_pool.dtype != torch.bfloat16
+            or out_pool.device != dev
+            or out_pool.shape[0] < 2
+        ):
+            return False
+        wargs = self._fused_comp_weights(compressor, ratio, coff, head_dim, dev)
+        if wargs is None:
+            return False
+        key = (layer_id, name)
+        fstate = self._fused_comp.get(key)
+        if fstate is not None:
+            if (
+                fstate["ratio"] != ratio
+                or fstate["coff"] != coff
+                or fstate["head_dim"] != head_dim
+                or fstate["state"].device != dev
+            ):
+                fstate = None
+        if fstate is None:
+            window = ratio * coff
+            window_blocks = max(1, (window + _FUSED_COMP_SBS - 1) // _FUSED_COMP_SBS + 1)
+            fstate = dict(
+                ratio=ratio,
+                coff=coff,
+                head_dim=head_dim,
+                window=window,
+                sbs=_FUSED_COMP_SBS,
+                window_blocks=window_blocks,
+                capacity=0,
+                state=torch.zeros(0, 0, dtype=torch.float32, device=dev),
+                scratch_idx=torch.zeros(0, 1, dtype=torch.int32, device=dev),
+                scratch_len=torch.zeros(0, dtype=torch.int32, device=dev),
+                group_of_slot={},
+                slot_next_pos={},
+                sbt_cache=None,
+            )
+            self._fused_comp[key] = fstate
+
+        # Validate host state before mutating anything.
+        slot_next = fstate["slot_next_pos"]
+        seeds = []
+        for i, (req_slot, p) in enumerate(zip(req_slots, positions)):
+            tracked = slot_next.get(req_slot)
+            if tracked is not None:
+                if tracked != p:
+                    return False
+                continue
+            st = self._comp_state.get((layer_id, req_slot, name))
+            if st is None or st["next_pos"] != p:
+                return False
+            seeds.append((i, req_slot, p, st))
+        for _, req_slot, _, _ in seeds:
+            if req_slot not in fstate["group_of_slot"]:
+                fstate["group_of_slot"][req_slot] = len(fstate["group_of_slot"])
+        need = len(fstate["group_of_slot"])
+        self._fused_ensure_capacity(fstate, need, dev)
+        sbs = fstate["sbs"]
+        window_blocks = fstate["window_blocks"]
+        max_sb = (cols + sbs - 1) // sbs
+        sbt_key = (tuple(req_slots), max_sb)
+        if fstate["sbt_cache"] is not None and fstate["sbt_cache"][0] == sbt_key:
+            sbt_d = fstate["sbt_cache"][1]
+        else:
+            groups = torch.tensor(
+                [fstate["group_of_slot"][s] for s in req_slots],
+                dtype=torch.int32,
+                device=dev,
+            )
+            j = torch.arange(max_sb, dtype=torch.int32, device=dev)
+            sbt_d = (
+                groups[:, None] * window_blocks + (j[None, :] % window_blocks)
+            ).to(torch.int32).contiguous()
+            fstate["sbt_cache"] = (sbt_key, sbt_d)
+        ape_d = wargs[2]
+        for i, req_slot, p, st in seeds:
+            if not self._fused_seed_slot(fstate, i, req_slot, p, st, sbt_d, ape_d):
+                return False
+            slot_next[req_slot] = p
+
+        fmeta = self._fused_step_inputs(meta, forward_batch, segments, dev)
+        pos32 = fmeta["pos32"]
+        wblk = (pos32 // sbs).to(torch.int64)
+        woff = (pos32 % sbs).to(torch.int32)
+        row_off = (
+            torch.arange(batch, dtype=torch.int64, device=dev) * max_sb
+        )
+        blk = sbt_d.reshape(-1)[row_off + wblk].to(torch.int32)
+        ssm = (blk * sbs + woff).to(torch.int32).contiguous()
+        sin_t, cos_t = self._fused_rope_tables(fmeta, compressor, ratio, dev)
+        max_dst_blocks = fmeta["max_dst_blocks"]
+        storage_block = page_size // ratio
+        dummy_slot = out_pool.shape[0] - 1
+        wkv_w, wgate_w, _, gamma_d = wargs
+        x_d = x.contiguous()
+        torch.ops.my_ops.compressor_decode_fused(
+            x_d,
+            sin_t,
+            cos_t,
+            pos32,
+            fmeta["ones"],
+            wkv_w,
+            wgate_w,
+            ape_d,
+            gamma_d,
+            fstate["state"],
+            out_pool,
+            ssm,
+            sbt_d,
+            fmeta["dbt"],
+            None, None, None, None, None, None, None, None, None,
+            fstate["scratch_idx"][:batch],
+            fstate["scratch_len"][:batch],
+            batch,
+            batch,
+            x_d.shape[1],
+            64,
+            ratio,
+            coff,
+            sbs,
+            storage_block,
+            head_dim,
+            0,
+            max_dst_blocks,
+            0,
+            max_sb,
+            0,
+            dummy_slot,
+            0,
+            1,
+        )
+        for req_slot, p in zip(req_slots, positions):
+            slot_next[req_slot] = p + 1
+        return True
+
+    def _fused_release_host(
+        self,
+        compressor,
+        layer_id: int,
+        req_slot: int,
+        name: str,
+        first_pos: int,
+    ) -> None:
+        """Called before the host path consumes a request's compressor state.
+
+        If the fused kernel advanced this request's state, rebuild the host
+        state from the device state rows; otherwise just drop the tracking."""
+        fstate = self._fused_comp.get((layer_id, name))
+        if fstate is None:
+            return
+        tracked = fstate["slot_next_pos"].pop(req_slot, None)
+        if tracked is None or tracked != first_pos:
+            return
+        self._fused_resync_host_state(fstate, compressor, layer_id, req_slot, name, first_pos)
+
+    def _fused_resync_host_state(
+        self, fstate, compressor, layer_id: int, req_slot: int, name: str, P: int
+    ) -> None:
+        ratio = fstate["ratio"]
+        coff = fstate["coff"]
+        head_dim = fstate["head_dim"]
+        sbs = fstate["sbs"]
+        window_blocks = fstate["window_blocks"]
+        dev = fstate["state"].device
+        wargs = self._fused_comp_weights(compressor, ratio, coff, head_dim, dev)
+        st = self._state(layer_id, req_slot, name)
+        if wargs is None:
+            st.update(next_pos=None, buf_kv=None, buf_gate=None,
+                      prior_kv=None, prior_gate=None, entry_count=0)
+            return
+        ape_cpu = wargs[2].cpu()
+        window = ratio * coff
+        lo = max(0, P - window)
+        g = fstate["group_of_slot"].get(req_slot)
+        if lo >= P or g is None:
+            st.update(next_pos=P, buf_kv=None, buf_gate=None, buf_start=P,
+                      prior_kv=None, prior_gate=None,
+                      entry_count=st.get("entry_count", 0))
+            return
+        cols = self.req_to_token_pool.req_to_token.shape[1]
+        max_sb = (cols + sbs - 1) // sbs
+        j = torch.arange(max_sb, dtype=torch.int32, device=dev)
+        sbt_row = (g * window_blocks + (j % window_blocks)).to(torch.int32)
+        pos = torch.arange(lo, P, dtype=torch.int32, device=dev)
+        wblk = (pos // sbs).to(torch.int32)
+        woff = (pos % sbs).to(torch.int32)
+        blk = sbt_row.index_select(0, wblk).to(torch.int64)
+        slots = (blk * sbs + woff.to(torch.int64)).to(torch.int64)
+        state_flat = fstate["state"].view(-1, head_dim)
+        c2 = 2 * coff
+        base = slots * c2
+        n_chan = 4 if ratio == 4 else 2
+        rows = torch.stack(
+            [state_flat[base + c] for c in range(n_chan)], dim=1
+        ).cpu()
+        last_b = ((P - 1) // ratio) * ratio + (ratio - 1)
+        if last_b > P - 1:
+            last_b -= ratio
+        if ratio == 4:
+            win_op = (
+                head_dim in (512, 128)
+                and hasattr(torch.ops, "my_ops")
+                and hasattr(torch.ops.my_ops, "dsv4_win_build")
+                and self._win_build_args(compressor, ratio, head_dim, dev) is not None
+            )
+            target = torch.bfloat16 if win_op else torch.float32
+            prior_kv = prior_gate = None
+            if last_b >= ratio - 1:
+                i0 = last_b - ratio + 1 - lo
+                i1 = last_b - lo + 1
+                prior_kv = rows[i0:i1, 0, :].contiguous().to(dev)
+                prior_gate = rows[i0:i1, 2, :].contiguous().to(dev)
+            buf_kv = buf_gate = None
+            buf_start = last_b + 1
+            if buf_start < P:
+                p = torch.arange(buf_start, P, dtype=torch.long)
+                r = rows[buf_start - lo : P - lo]
+                ape_r = ape_cpu[p % ratio]
+                kv_all = torch.cat([r[:, 0, :], r[:, 1, :]], dim=-1)
+                gate_ca = r[:, 2, :] - ape_r[:, :head_dim]
+                gate_cb = r[:, 3, :] - ape_r[:, head_dim : 2 * head_dim]
+                gate_all = torch.cat([gate_ca, gate_cb], dim=-1)
+                buf_kv = kv_all.to(target).contiguous().to(dev)
+                buf_gate = gate_all.to(target).contiguous().to(dev)
+            st.update(next_pos=P, buf_kv=buf_kv, buf_gate=buf_gate,
+                      buf_start=buf_start, prior_kv=prior_kv,
+                      prior_gate=prior_gate, entry_count=st.get("entry_count", 0))
+        else:
+            buf_kv = buf_gate = None
+            buf_start = last_b + 1
+            if buf_start < P:
+                p = torch.arange(buf_start, P, dtype=torch.long)
+                r = rows[buf_start - lo : P - lo]
+                ape_r = ape_cpu[p % ratio]
+                buf_kv = r[:, 0, :].contiguous().to(dev)
+                buf_gate = (r[:, 1, :] - ape_r).contiguous().to(dev)
+            st.update(next_pos=P, buf_kv=buf_kv, buf_gate=buf_gate,
+                      buf_start=buf_start, prior_kv=None, prior_gate=None,
+                      entry_count=st.get("entry_count", 0))
+
     def _compress_windows(
         self,
         compressor,
@@ -795,6 +1316,7 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             seg_pos = seg["positions"]
             req_slot = seg["req_slot"]
             first_pos = int(seg_pos[0])
+            self._fused_release_host(compressor, layer_id, req_slot, name, first_pos)
             st = self._state(layer_id, req_slot, name)
             if st["next_pos"] is not None and st["next_pos"] != first_pos:
                 st.update(next_pos=None, buf_kv=None, buf_gate=None,
@@ -970,6 +1492,11 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             return
         meta = self.forward_metadata or self._build_rows(forward_batch)
         t0 = profile.start()
+        if self._try_compress_decode_fused(
+            compressor, x, forward_batch, meta, layer_id, "compressor"
+        ):
+            profile.mark("comp_windows", t0)
+            return
         kv_score = compressor.compute_kv_score(x, forward_batch)
         t0 = profile.mark("comp_score", t0)
         self._compress_windows(compressor, kv_score, forward_batch, meta["segments"], layer_id, "compressor")
@@ -982,6 +1509,11 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             return
         meta = self.forward_metadata or self._build_rows(forward_batch)
         t0 = profile.start()
+        if self._try_compress_decode_fused(
+            compressor, x, forward_batch, meta, layer_id, "indexer"
+        ):
+            profile.mark("comp_index_windows", t0)
+            return
         kv_score = compressor.compute_kv_score(x, forward_batch)
         t0 = profile.mark("comp_index_score", t0)
         self._compress_windows(compressor, kv_score, forward_batch, meta["segments"], layer_id, "indexer")
