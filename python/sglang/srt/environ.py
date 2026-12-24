@@ -536,6 +536,14 @@ class Envs:
     # Per-section wall-time breakdown (device-synced) for the DSV4 TPU decoder
     # path, printed once per forward from the last decoder layer.
     SGLANG_DSV4_TPU_PROFILE = EnvBool(False)
+    # Use the fused my_ops.mqa_single_attention kernel for the DSV4 TPU decode
+    # attention core.
+    SGLANG_DSV4_TPU_MQA_OP = EnvBool(True)
+    # Use my_ops.dsv4_mqa_prefill for fresh DSV4 TPU prefill attention.
+    SGLANG_DSV4_TPU_MQA_PREFILL = EnvBool(True)
+    # Self-check of the fused decode attention against the torch chain on the
+    # first decode layer; prints one comparison line per forward.
+    SGLANG_DSV4_TPU_MQA_DEBUG = EnvBool(False)
     # Use the tilelang PPL online-softmax flash-attention kernel for the TPU
     # attention backend instead of the per-head 2D-matmul loop. On any error
     # (kernel build/launch) the backend falls back to the torch loop.

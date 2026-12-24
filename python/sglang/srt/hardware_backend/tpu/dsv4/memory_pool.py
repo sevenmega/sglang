@@ -76,7 +76,10 @@ class TpuSingleKVPool(DeepSeekV4SingleKVPool):
         # indexed by full_loc // ratio which stays below size + global_page_size.
         rows = self.size + self.global_page_size + self.page_size
         self.bytes_per_page_padded = self.page_size * self.kv_cache_total_dim * 2
-        return torch.empty(
+        # Zero-filled: `mqa_single_attention` gathers row 0 for every -1 window
+        # index and masks it with a -15000 penalty; uninitialized garbage there
+        # swamps the penalty.
+        return torch.zeros(
             rows, self.kv_cache_total_dim, dtype=torch.bfloat16, device=self.device
         )
 
@@ -135,7 +138,7 @@ class TpuIndexerPool(DeepSeekV4IndexerPool):
         rows = self.size + self.global_page_size + self.page_size
         self.index_k_with_scale_buffer = None
         self.index_k_bf16_buffer = [
-            torch.empty(rows, self.index_head_dim, dtype=torch.bfloat16, device=self.device)
+            torch.zeros(rows, self.index_head_dim, dtype=torch.bfloat16, device=self.device)
             for _ in range(self.layer_num)
         ]
 

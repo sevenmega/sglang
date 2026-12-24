@@ -2458,6 +2458,12 @@ class MQALayer(MqaAttentionBase):
             float(self.eps),
         )
         _t0 = _prof.mark("fused_qkv", _t0)
+        mqa_mode = attn_backend.tpu_mqa_mode(forward_batch, self.compress_ratio)
+        if mqa_mode is not None:
+            # The op does its own RoPE and cache write; hand it the normed
+            # pre-rope projections.
+            self._tpu_mqa_mode = mqa_mode
+            return q_out, kv_out, None
         q = tpu_ops.rope_interleaved_positions(
             q_out, self.freqs_cis, positions, self.qk_rope_head_dim
         )
@@ -2576,6 +2582,7 @@ class MQALayer(MqaAttentionBase):
         k_rope_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
+        self._tpu_mqa_mode = None
         if (
             _is_tpu
             and q_out is None
@@ -3254,27 +3261,64 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache,
                 )
             else:
-                o = attn_backend.forward(
-                    q=attn_q,
-                    k=attn_k,
-                    v=attn_k,
-                    layer=self.attn_mqa,
-                    forward_batch=forward_batch,
-                    compress_ratio=self.compress_ratio,
-                    attn_sink=attn_sink,
-                    save_kv_cache=save_kv_cache,
-                    # HIP only, for the same reason as rope_kwargs above
-                    **({} if inv_rope is None else {"inv_rope": inv_rope}),
-                )
+                tpu_mqa_mode = getattr(self, "_tpu_mqa_mode", None) if _is_tpu else None
+                o = None
+                if tpu_mqa_mode == "decode":
+                    o = attn_backend.mqa_decode_forward(
+                        layer_id=self.attn_mqa.layer_id,
+                        q=q,
+                        kv=kv,
+                        freqs_cis=self.freqs_cis,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        attn_sink=attn_sink[: self.n_local_heads],
+                        compress_ratio=self.compress_ratio,
+                        scale=self.softmax_scale,
+                    )
+                elif tpu_mqa_mode == "prefill":
+                    o = attn_backend.dsv4_prefill_forward(
+                        layer_id=self.attn_mqa.layer_id,
+                        q=q,
+                        kv=kv,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        attn_sink=attn_sink[: self.n_local_heads],
+                        compress_ratio=self.compress_ratio,
+                        scale=self.softmax_scale,
+                        freqs_cis=self.freqs_cis,
+                    )
+                if tpu_mqa_mode is not None and o is None:
+                    # The fused op declined the batch after prepare already
+                    # skipped its RoPE + KV store; finish those here and run the
+                    # torch chain, with the inverse RoPE left to _project_wo_a.
+                    o = self._tpu_mqa_fallback(
+                        q, kv, positions, forward_batch, attn_backend, attn_sink
+                    )
+                    self._tpu_mqa_mode = None
+                elif tpu_mqa_mode is None:
+                    o = attn_backend.forward(
+                        q=attn_q,
+                        k=attn_k,
+                        v=attn_k,
+                        layer=self.attn_mqa,
+                        forward_batch=forward_batch,
+                        compress_ratio=self.compress_ratio,
+                        attn_sink=attn_sink,
+                        save_kv_cache=save_kv_cache,
+                        # HIP only, for the same reason as rope_kwargs above
+                        **({} if inv_rope is None else {"inv_rope": inv_rope}),
+                    )
             o = o[:, tp_slice, :]
             if _is_tpu:
                 _tt0 = _tprof.mark("attn_kernel", _tt0)
+        rope_done = _is_tpu and getattr(self, "_tpu_mqa_mode", None) is not None
         o = self._project_wo_a(
             o,
             positions=positions,
             forward_batch=forward_batch,
             inv_rope=inv_rope,
             wo_a_quant_freqs=wo_a_quant_freqs,
+            rope_done=rope_done,
         )
         if _is_tpu:
             _tt0 = _tprof.mark("wo_a", _tt0)
@@ -3283,7 +3327,48 @@ class MQALayer(MqaAttentionBase):
             _tprof.mark("wo_b", _tt0)
         return o
 
-    def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
+    def _tpu_mqa_fallback(
+        self, q, kv, positions, forward_batch, attn_backend, attn_sink
+    ):
+        from sglang.srt.hardware_backend.tpu.dsv4 import ops as tpu_ops
+
+        cos, sin = tpu_ops.rope_tables_for_positions(
+            self.freqs_cis, positions, q.device
+        )
+        q_r = (
+            tpu_ops.apply_rope_tail(
+                q.contiguous(), cos, sin, self.qk_rope_head_dim, inplace=False
+            )
+            .to(torch.bfloat16)
+        )
+        kv_r = (
+            tpu_ops.apply_rope_tail(
+                kv.contiguous().unsqueeze(1),
+                cos,
+                sin,
+                self.qk_rope_head_dim,
+                inplace=False,
+            )
+            .to(torch.bfloat16)
+            .squeeze(1)
+        )
+        swa_loc = attn_backend.get_swa_out_cache_loc(forward_batch)
+        buf = get_token_to_kv_pool().get_swa_raw_buffer(self.layer_id)
+        buf[swa_loc.to(torch.int32)] = kv_r
+        return attn_backend.forward(
+            q=q_r,
+            k=q_r,
+            v=q_r,
+            layer=self.attn_mqa,
+            forward_batch=forward_batch,
+            compress_ratio=self.compress_ratio,
+            attn_sink=attn_sink,
+            save_kv_cache=False,
+        )
+
+    def _project_wo_a(
+        self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs, rope_done=False
+    ):
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
@@ -3339,7 +3424,12 @@ class MQALayer(MqaAttentionBase):
                     sin4,
                     qk_nope_dim=self.qk_nope_head_dim,
                 )
-            elif inv_rope is None and not fuse_rope_wo_a and not fuse_rope_quant:
+            elif (
+                inv_rope is None
+                and not rope_done
+                and not fuse_rope_wo_a
+                and not fuse_rope_quant
+            ):
                 # The fused path folds this in; it must not run twice.
                 fused_rope_inplace(
                     o[..., -self.qk_rope_head_dim :],

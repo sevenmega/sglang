@@ -163,7 +163,482 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                     csa_slots=csa_slots,
                     hca_slots=hca_slots,
                 )
-        return dict(segments=segments, rows=rows_meta)
+        meta = dict(segments=segments, rows=rows_meta)
+        if mode.is_decode():
+            meta["mqa_decode"] = self._build_mqa_decode_inputs(
+                segments, rows_meta, sw
+            )
+        else:
+            meta["mqa_decode"] = None
+        return meta
+
+    def _build_mqa_decode_inputs(self, segments, rows_meta, sw):
+        """Layer-independent index tensors for `my_ops.mqa_single_attention`.
+
+        Built once per forward and reused by every layer: the window slots
+        (`req_to_token`-derived) and compressed-entry slots depend only on the
+        request positions, not on the layer.
+        """
+        if sw != 128:
+            return None
+        if len(segments) != sum(len(seg["rows"]) for seg in segments):
+            return None
+        T = sum(len(seg["rows"]) for seg in segments)
+        if any(seg["rows"] != [i] for i, seg in enumerate(segments)):
+            return None
+        dev = self.device
+        win_host = []
+        save_host = []
+        csa_host = []
+        hca_host = []
+        for seg in segments:
+            r = seg["rows"][0]
+            rm = rows_meta[r]
+            swa = tpu_ops.to_host(rm["swa_loc"]).to(torch.int64).tolist()
+            if len(swa) > sw or not swa:
+                return None
+            win_host.append([-1] * (sw - len(swa)) + swa[::-1])
+            save_host.append(int(swa[0]))
+            csa = tpu_ops.to_host(rm["csa_slots"]).to(torch.int64).tolist()
+            if len(csa) > 512:
+                return None
+            csa_host.append(csa)
+            hca = (
+                tpu_ops.to_host(rm["hca_slots"]).to(torch.int64).tolist()
+                if rm["hca_slots"] is not None
+                else []
+            )
+            if len(hca) > 512:
+                return None
+            hca_host.append(hca)
+
+        def pad_rows(lists):
+            width = max((len(x) for x in lists), default=0)
+            if width == 0:
+                return None, 0
+            rows = []
+            for lst in lists:
+                rows.append([-1] * (width - len(lst)) + lst)
+            return (
+                torch.tensor(rows, dtype=torch.int32, device=dev),
+                width,
+            )
+
+        win_idx = torch.tensor(win_host, dtype=torch.int32, device=dev)
+        save = torch.tensor(save_host, dtype=torch.int32, device=dev)
+        csa_idx, csa_w = pad_rows(csa_host)
+        hca_idx, hca_w = pad_rows(hca_host)
+        lens = torch.tensor(
+            [sw - row.count(-1) for row in win_host], dtype=torch.int32, device=dev
+        )
+        total = torch.tensor([T], dtype=torch.int32, device=dev)
+        return dict(
+            win_idx=win_idx,
+            save=save,
+            lens=lens,
+            total=total,
+            csa_idx=csa_idx,
+            csa_w=csa_w,
+            hca_idx=hca_idx,
+            hca_w=hca_w,
+        )
+
+    def mqa_decode_forward(
+        self,
+        *,
+        layer_id: int,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch,
+        attn_sink: torch.Tensor,
+        compress_ratio: int,
+        scale: float,
+    ) -> Optional[torch.Tensor]:
+        """Run one fused `mqa_single_attention` launch for a decode batch.
+
+        q is the pre-rope head-normalized query [T, H, D] bf16 and kv the
+        pre-rope normed key [T, D] bf16. The op applies RoPE to both, writes
+        the roped key into the SWA buffer at each row's slot, attends over the
+        SWA window plus the compressed tier with sinks, and applies the
+        inverse output RoPE -- returning None when the inputs are not in the
+        layout the op accepts (caller falls back to the torch chain).
+        """
+        meta = self.forward_metadata or self._build_rows(forward_batch)
+        info = meta.get("mqa_decode")
+        if info is None:
+            return None
+        if q.dim() != 3 or q.dtype != torch.bfloat16 or kv.dtype != torch.bfloat16:
+            return None
+        T, H, D = q.shape
+        if D != 512 or H % 4 != 0 or H > 64:
+            return None
+        if info["win_idx"].shape[0] != T:
+            return None
+        dev = q.device
+        cos, sin = tpu_ops.tiled_rope_tables_for_positions(
+            freqs_cis, positions, dev, torch.bfloat16
+        )
+        swa_buf = self.token_to_kv_pool.get_swa_raw_buffer(layer_id)
+        extra_args = (None, None, None)
+        if compress_ratio == 128:
+            e_idx = info["hca_idx"]
+            if e_idx is not None:
+                extra_args = (
+                    e_idx,
+                    None,
+                    self.token_to_kv_pool.get_extra_key_buffer_tpu(layer_id),
+                )
+        elif compress_ratio == 4:
+            e_idx = info["csa_idx"]
+            if e_idx is not None:
+                extra_args = (
+                    e_idx,
+                    None,
+                    self.token_to_kv_pool.get_extra_key_buffer_tpu(layer_id),
+                )
+        out = torch.empty(T, H, D, dtype=torch.bfloat16, device=dev)
+        extra_lens = None
+        if extra_args[0] is not None:
+            extra_lens = torch.full(
+                (T,), extra_args[0].shape[1], dtype=torch.int32, device=dev
+            )
+        torch.ops.my_ops.mqa_single_attention(
+            out,
+            q.contiguous(),
+            kv.contiguous(),
+            cos,
+            sin,
+            info["win_idx"],
+            info["lens"],
+            info["save"],
+            info["total"],
+            attn_sink.float().contiguous(),
+            swa_buf,
+            extra_args[0],
+            extra_lens,
+            extra_args[2],
+            float(scale),
+        )
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_DSV4_TPU_MQA_DEBUG.get() and layer_id in (0, 2, 3):
+            try:
+                self._mqa_debug_check(
+                    q=q,
+                    kv=kv,
+                    freqs_cis=freqs_cis,
+                    positions=positions,
+                    info=info,
+                    compress_ratio=compress_ratio,
+                    attn_sink=attn_sink,
+                    scale=scale,
+                    op_out=out,
+                    swa_buf=swa_buf,
+                    extra_pool=extra_args[2],
+                    extra_idx=extra_args[0],
+                    cos=cos,
+                    sin=sin,
+                )
+            except Exception as exc:  # noqa: BLE001 - debug hook
+                print(f"[mqa dbg] check failed: {exc!r}", flush=True)
+        return out
+
+    def _mqa_debug_check(
+        self, *, q, kv, freqs_cis, positions, info, compress_ratio,
+        attn_sink, scale, op_out, swa_buf, extra_pool, extra_idx, cos, sin,
+    ):
+        """Compare the fused op's output with the torch attention chain."""
+        T, H, D = q.shape
+        dev = q.device
+        cos_f, sin_f = tpu_ops.rope_tables_for_positions(freqs_cis, positions, dev)
+        print(
+            f"[mqa dbg] layer ratio={compress_ratio} T={T} H={H} "
+            f"cos[0,:4]={cos[0, :4].float().cpu().tolist()} "
+            f"cos_f[0,:4]={cos_f[0, :4].float().cpu().tolist()} "
+            f"pos={tpu_ops.to_host(positions).tolist()[:8]} "
+            f"save={tpu_ops.to_host(info['save']).tolist()[:8]} "
+            f"win_last={tpu_ops.to_host(info['win_idx'])[:, -4:].tolist()[:2]} "
+            f"sink[:4]={attn_sink.float()[:4].cpu().tolist()}",
+            flush=True,
+        )
+        q_ref = tpu_ops.apply_rope_tail(
+            q.clone(), cos_f, sin_f, 64, inplace=False
+        ).to(torch.bfloat16)
+        kv_ref = tpu_ops.apply_rope_tail(
+            kv.clone(), cos_f, sin_f, 64, inplace=False
+        ).to(torch.bfloat16)
+        cache = swa_buf.clone()
+        cache[info["save"].to(torch.int32)] = kv_ref
+        win = info["win_idx"].cpu()
+        e_idx_h = extra_idx.cpu().tolist() if extra_idx is not None else None
+        sink = attn_sink.float().reshape(H)
+        out_ref = torch.empty(T, H, D, dtype=torch.bfloat16, device=dev)
+        ex_h = (
+            extra_pool.index_select(
+                0, torch.clamp(extra_idx, min=0).reshape(-1).to(torch.int32)
+            ).reshape(T, -1, D)
+            if extra_idx is not None
+            else None
+        )
+        for r in range(T):
+            valid = [int(s) for s in win[r] if int(s) >= 0]
+            keys = [
+                cache.index_select(
+                    0, torch.tensor(valid, dtype=torch.int32, device=dev)
+                )
+            ]
+            if extra_idx is not None:
+                cols = [j for j, x in enumerate(e_idx_h[r]) if x >= 0]
+                if cols:
+                    keys.append(ex_h[r, cols])
+            keys = torch.cat(keys, 0)
+            scores = torch.matmul(q_ref[r], keys.t()).float() * scale
+            s = torch.cat([scores, sink.view(H, 1)], dim=1)
+            s = s - torch.max(s, dim=1, keepdim=True).values
+            p = torch.softmax(s, dim=1)[:, :-1].to(torch.bfloat16)
+            o_r = torch.matmul(p, keys).to(torch.bfloat16)
+            o_r = tpu_ops.apply_rope_tail(
+                o_r.clone(), cos_f[r : r + 1], -sin_f[r : r + 1], 64,
+                inverse=False, inplace=False,
+            ).to(torch.bfloat16)
+            out_ref[r] = o_r
+        torch.tpu.synchronize()
+        a = op_out.float().cpu()
+        b = out_ref.float().cpu()
+        d = (a - b).abs()
+        cs = torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0).item()
+        print(
+            f"[mqa dbg] cos={cs:.6f} maxdiff={d.max().item():.4g} "
+            f"mean={d.mean().item():.4g} op_abs={a.abs().max().item():.4g} "
+            f"ref_abs={b.abs().max().item():.4g} "
+            f"op_finite={torch.isfinite(a).all().item()} ref_finite={torch.isfinite(b).all().item()}",
+            flush=True,
+        )
+
+
+    def _tpu_mqa_ops_ok(self) -> bool:
+        return (
+            hasattr(torch.ops, "my_ops")
+            and hasattr(torch.ops.my_ops, "mqa_single_attention")
+            and hasattr(torch.ops.my_ops, "dsv4_mqa_prefill")
+        )
+
+    def _c4_needs_scores(self, forward_batch) -> bool:
+        """True when a CSA layer's indexer must compute scores (long context).
+
+        When False the selection is the plain causal prefix and the fused
+        attention op can read the whole compressed tier itself.
+        """
+        meta = self.forward_metadata or self._build_rows(forward_batch)
+        segments = meta.get("segments") or []
+        ratio = 4
+        try:
+            index_topk = self.index_topk
+        except AttributeError:
+            return True
+        for seg in segments:
+            if max(((p + 1) // ratio for p in seg["positions"]), default=0) > index_topk:
+                return True
+        return False
+
+    def tpu_mqa_mode(self, forward_batch, compress_ratio: int) -> Optional[str]:
+        """Which fused attention op can serve this forward, if any.
+
+        'decode' -> my_ops.mqa_single_attention, 'prefill' -> my_ops.dsv4_mqa_prefill,
+        None -> the torch attention loop.
+        """
+        from sglang.srt.environ import envs
+
+        if not self._tpu_mqa_ops_ok():
+            return None
+        if self.sliding_window != 128 or compress_ratio not in (0, 4, 128):
+            return None
+        if compress_ratio == 4 and self._c4_needs_scores(forward_batch):
+            return None
+        mode = forward_batch.forward_mode
+        meta = self.forward_metadata or self._build_rows(forward_batch)
+        if mode.is_decode():
+            if not envs.SGLANG_DSV4_TPU_MQA_OP.get():
+                return None
+            if meta.get("mqa_decode") is None:
+                return None
+            return "decode"
+        if mode.is_extend_without_speculative() and not mode.is_mixed():
+            if not envs.SGLANG_DSV4_TPU_MQA_PREFILL.get():
+                return None
+            if self._prefill_plan(meta, compress_ratio) is not None:
+                return "prefill"
+        return None
+
+    def _prefill_plan(self, meta, compress_ratio: int):
+        """Validate a fresh-prefix extend batch for `dsv4_mqa_prefill`.
+
+        Requires every segment to start at position 0 with consecutive
+        positions (the kernel folds logical blocks through a block table and
+        has no notion of a cached prefix), and batch <= 8 (kernel fixed-size
+        scalar arrays).
+        """
+        if not meta.get("segments"):
+            return None
+        segments = meta["segments"]
+        if len(segments) > 8:
+            return None
+        width = 0
+        for seg in segments:
+            pos = seg["positions"]
+            if not pos or pos[0] != 0:
+                return None
+            if pos != list(range(len(pos))):
+                return None
+            width += len(pos)
+        if width == 0:
+            return None
+        return segments
+
+    def dsv4_prefill_forward(
+        self,
+        *,
+        layer_id: int,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch,
+        attn_sink: torch.Tensor,
+        compress_ratio: int,
+        scale: float,
+        freqs_cis: torch.Tensor,
+        csa_causal: bool = True,
+    ) -> Optional[torch.Tensor]:
+        """Run one fused `dsv4_mqa_prefill` launch for a fresh extend batch.
+
+        q is the pre-rope head-normalized query [T, H, 512] bf16 and kv the
+        pre-rope normed key [T, 512] bf16. The op applies RoPE to both, scatters
+        the roped keys into the SWA cache, attends over the causal 128-band +
+        compressed tier with sinks, and applies the inverse output RoPE.
+        """
+        meta = self.forward_metadata or self._build_rows(forward_batch)
+        segments = self._prefill_plan(meta, compress_ratio)
+        if segments is None:
+            return None
+        if (
+            q.dim() != 3
+            or q.dtype != torch.bfloat16
+            or kv.dtype != torch.bfloat16
+            or not kv.is_contiguous()
+        ):
+            return None
+        T, H, D = q.shape
+        if D != 512 or H > 64:
+            return None
+        if compress_ratio == 4 and not csa_causal:
+            return None
+        dev = q.device
+        swa_loc = self.get_swa_out_cache_loc(forward_batch)
+        if swa_loc.numel() != T:
+            return None
+        swa_host = tpu_ops.to_host(swa_loc).to(torch.int64).tolist()
+        if len(swa_host) != T:
+            return None
+        req_to_token = self.req_to_token_pool.req_to_token
+        blocks_per = []
+        rows_ok = True
+        max_blocks = 0
+        for seg in segments:
+            n = len(seg["positions"])
+            max_blocks = max(max_blocks, (n + 63) // 64)
+            blocks_per.append((seg, n))
+        block_table = [[0] * max_blocks for _ in range(len(segments))]
+        extra_width = 0
+        if compress_ratio in (4, 128):
+            ratio = compress_ratio
+            for seg, n in blocks_per:
+                extra_width = max(extra_width, ((n - 1) + 1) // ratio)
+            if extra_width > 512:
+                return None
+        extra_rows = [[-1] * extra_width for _ in range(T)] if extra_width else None
+        row_off = 0
+        for ri, (seg, n) in enumerate(blocks_per):
+            row_slots = swa_host[row_off : row_off + n]
+            # blocks must be 64-slot aligned groups in the SWA pool
+            for b in range((n + 63) // 64):
+                base = row_slots[b * 64]
+                if base % 64 != 0:
+                    rows_ok = False
+                    break
+                for p in range(b * 64, min((b + 1) * 64, n)):
+                    if row_slots[p] != base + (p - b * 64):
+                        rows_ok = False
+                        break
+                if not rows_ok:
+                    break
+                block_table[ri][b] = base // 64
+            if not rows_ok:
+                break
+            for b in range((n + 63) // 64, max_blocks):
+                block_table[ri][b] = block_table[ri][(n - 1) // 64]
+            if extra_width:
+                req_slot = seg["req_slot"]
+                row = tpu_ops.to_host(
+                    req_to_token[req_slot, :n].to(torch.int64)
+                ).tolist()
+                for i in range(n):
+                    thr = (i + 1) // compress_ratio
+                    if thr > extra_width:
+                        thr = extra_width
+                    if compress_ratio == 4:
+                        vals = [row[min(4 * j + 3, n - 1)] // 4 for j in range(thr)]
+                    else:
+                        vals = [row[min(128 * j + 127, n - 1)] // 128 for j in range(thr)]
+                    extra_rows[row_off + i][:thr] = vals
+            row_off += n
+        if not rows_ok:
+            return None
+        input_lengths = torch.tensor(
+            [n for _, n in blocks_per], dtype=torch.int32, device=dev
+        )
+        cache_lengths = torch.zeros(
+            len(segments), dtype=torch.int32, device=dev
+        )
+        block_table_t = torch.tensor(block_table, dtype=torch.int32, device=dev)
+        save_slots = torch.tensor(swa_host, dtype=torch.int32, device=dev)
+        cos, sin = tpu_ops.tiled_rope_tables_for_positions(
+            freqs_cis, positions, dev, torch.float32
+        )
+        q_fp32 = q.float().contiguous()
+        swa_buf = self.token_to_kv_pool.get_swa_raw_buffer(layer_id)
+        sink = attn_sink.float().contiguous()
+        e_args = (None, None, None)
+        if extra_width:
+            e_idx = torch.tensor(extra_rows, dtype=torch.int32, device=dev)
+            pos_host = tpu_ops.to_host(positions).to(torch.int64).tolist()
+            e_lens = torch.tensor(
+                [(int(p) + 1) // compress_ratio for p in pos_host],
+                dtype=torch.int32,
+                device=dev,
+            )
+            e_pool = self.token_to_kv_pool.get_extra_key_buffer_tpu(layer_id)
+            e_args = (e_idx, e_lens, e_pool)
+        out, _, _ = torch.ops.my_ops.dsv4_mqa_prefill(
+            q_fp32,
+            kv,
+            cos,
+            sin,
+            input_lengths,
+            cache_lengths,
+            save_slots,
+            block_table_t,
+            swa_buf,
+            sink,
+            e_args[0],
+            e_args[1],
+            e_args[2],
+            128,
+            extra_width,
+            float(scale),
+        )
+        return out
 
     # ---- compressor ----
 

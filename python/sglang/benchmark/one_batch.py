@@ -1092,6 +1092,12 @@ def main(server_args, bench_args):
         # must agree, so run on base_gpu_id (set it equal to SGLANG_TPU_DEVICE_ID).
         work_func(server_args, port_args, bench_args, server_args.base_gpu_id, 0)
     else:
+        # On TPU each rank binds the chip named by its own gpu_id argument
+        # (reindex_device_id is the identity there), so the ranks must start at
+        # --base-gpu-id rather than 0.
+        from sglang.srt.utils import is_tpu
+
+        rank_base = server_args.base_gpu_id if is_tpu() else 0
         workers = []
         for tp_rank in range(local_rank_start, local_rank_end):
             with maybe_reindex_device_id(tp_rank - local_rank_start) as gpu_id:
@@ -1101,7 +1107,7 @@ def main(server_args, bench_args):
                         server_args,
                         port_args,
                         bench_args,
-                        gpu_id,
+                        gpu_id + rank_base,
                         tp_rank,
                     ),
                 )

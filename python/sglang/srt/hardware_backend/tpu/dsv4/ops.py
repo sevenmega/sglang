@@ -168,6 +168,55 @@ def _dup_rope_tables(
     return got
 
 
+_TILED_ROPE_TABLE_CACHE: dict = {}
+
+
+def _tiled_rope_tables(
+    freqs_cis: torch.Tensor, device: torch.device, dtype: torch.dtype = torch.bfloat16
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """[max_pos, 2*rope_half] tables with both halves identical
+    ([c0..c31, c0..c31]); the layout mqa_single_attention / dsv4_mqa_prefill
+    read, which take the leading rope_half entries as the pair angles."""
+    key = (id(freqs_cis), freqs_cis._version, freqs_cis.shape, str(device), dtype)
+    got = _TILED_ROPE_TABLE_CACHE.get(key)
+    if got is None:
+        cos_h, sin_h = _host_cos_sin(freqs_cis)[:2]
+        c = (
+            torch.cat([cos_h, cos_h], dim=-1)
+            .to(dtype)
+            .contiguous()
+            .to(device)
+        )
+        s = (
+            torch.cat([sin_h, sin_h], dim=-1)
+            .to(dtype)
+            .contiguous()
+            .to(device)
+        )
+        got = (c, s)
+        _TILED_ROPE_TABLE_CACHE[key] = got
+        if len(_TILED_ROPE_TABLE_CACHE) > 32:
+            for k in list(_TILED_ROPE_TABLE_CACHE)[:16]:
+                _TILED_ROPE_TABLE_CACHE.pop(k, None)
+    return got
+
+
+def tiled_rope_tables_for_positions(
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    device: torch.device,
+    dtype: torch.dtype = torch.bfloat16,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Gather the tiled (both halves equal) cos/sin rows [T, 64] for
+    `positions`, contiguous, in `dtype`."""
+    c_tab, s_tab = _tiled_rope_tables(freqs_cis, device, dtype)
+    pos = positions.to(torch.int32).reshape(-1)
+    return (
+        c_tab.index_select(0, pos).contiguous(),
+        s_tab.index_select(0, pos).contiguous(),
+    )
+
+
 def rope_interleaved_positions(
     x: torch.Tensor,
     freqs_cis: torch.Tensor,
