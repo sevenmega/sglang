@@ -74,6 +74,7 @@ def _prepare_ffn_input(layer, hidden_states, residual, post, comb, forward_batch
             post_attn_norm_weight,
             layer.post_attention_layernorm.variance_epsilon,
             fn_transpose=True,
+            slot="local",
         )
         if fused is not None:
             residual, hidden_states, post, comb, norm_fused = fused
@@ -292,6 +293,7 @@ class NonCudaDecoderMixin:
                 input_norm_weight,
                 self.input_layernorm.variance_epsilon,
                 fn_transpose=_is_gfx1250_supported,
+                slot="next",
             )
         if fused is not None:
             residual, hidden_states, post, comb, norm_fused = fused

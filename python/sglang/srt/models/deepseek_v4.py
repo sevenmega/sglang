@@ -3683,7 +3683,9 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self.rms_norm_eps = config.rms_norm_eps
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
         self.use_fused_mhc_post_pre = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
+            is_cross_layer_mhc_fusion_enabled()
+            or _is_fused_mhc_post_pre_enabled_xpu()
+            or _is_tpu
         )
         # The fused post+pre boundary bakes in the same-sublayer pre-mix.
         self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
@@ -4418,6 +4420,7 @@ class DeepseekV4Model(nn.Module):
             self.use_fused_mhc_post_pre = (
                 is_cross_layer_mhc_fusion_enabled()
                 or _is_fused_mhc_post_pre_enabled_xpu()
+                or _is_tpu
             )
 
         self.dspark_layers_to_capture: Optional[List[int]] = None

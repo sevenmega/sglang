@@ -770,6 +770,93 @@ def tpu_mhc_pre_with_norm(
     )
 
 
+_TPU_MHC_FUSED_BUFS = {}
+
+
+def _tpu_mhc_fused_bufs(n: int, hidden: int, slot: str, device: torch.device):
+    key = (n, hidden, slot, str(device))
+    bufs = _TPU_MHC_FUSED_BUFS.get(key)
+    if bufs is None:
+        bufs = (
+            torch.empty(n, 4, hidden, dtype=torch.bfloat16, device=device),
+            torch.empty(n, 4, dtype=torch.float32, device=device),
+            torch.empty(n, 4, 4, dtype=torch.float32, device=device),
+            torch.empty(n, hidden, dtype=torch.bfloat16, device=device),
+            torch.empty(n, hidden, dtype=torch.float8_e4m3fn, device=device),
+            torch.empty(
+                n, hidden // _TPU_MHC_BLOCK, dtype=torch.float32, device=device
+            ),
+        )
+        _TPU_MHC_FUSED_BUFS[key] = bufs
+    return bufs
+
+
+def tpu_mhc_fused_post_pre(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    rms_eps: float,
+    hc_eps: float,
+    hc_post_mult_value: float,
+    norm_eps: float,
+    sinkhorn_iters: int,
+    slot: str,
+):
+    """Fused hc_post + next hc_pre + RMSNorm via `my_ops.mhc_fused_with_norm`.
+
+    Returns `(residual, layer, post, comb)` or None when the shape/device
+    falls outside the kernel's contract. `slot` names the boundary ("local"
+    attn->FFN, "next" FFN->next layer): the two boundaries alternate slots so
+    a fused call never writes the residual buffer it reads.
+    """
+    if x.device.type != "tpu" or x.dtype != torch.bfloat16 or x.dim() != 2:
+        return None
+    if residual.dim() != 3 or residual.dtype != torch.bfloat16:
+        return None
+    n, hidden = x.shape
+    if residual.shape != (n, 4, hidden):
+        return None
+    if hidden > 8192 or hidden % _TPU_MHC_BLOCK != 0:
+        return None
+    op = getattr(torch.ops.my_ops, "mhc_fused_with_norm", None)
+    if op is None or norm_weight is None:
+        return None
+    fn, scale, base = _tpu_mhc_consts(hc_fn, hc_scale, hc_base, x.device)
+    norm_w = norm_weight.to(torch.bfloat16).contiguous()
+    res_c, post_c, comb_c, layer, layer_q, layer_s = _tpu_mhc_fused_bufs(
+        n, hidden, slot, x.device
+    )
+    op(
+        res_c,
+        post_c,
+        comb_c,
+        layer,
+        layer_q,
+        layer_s,
+        x.contiguous(),
+        residual.contiguous(),
+        post_mix,
+        comb_mix,
+        fn,
+        scale,
+        base,
+        norm_w,
+        rms_eps,
+        hc_eps,
+        hc_post_mult_value,
+        norm_eps,
+        sinkhorn_iters,
+        _TPU_MHC_BLOCK,
+    )
+    return res_c, layer, post_c, comb_c
+
+
 # ---------------------------------------------------------------------------
 # Step 4 -- rebuild the streams, optionally collapsing the next input too
 # ---------------------------------------------------------------------------

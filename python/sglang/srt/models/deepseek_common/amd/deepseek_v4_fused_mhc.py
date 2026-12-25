@@ -29,6 +29,7 @@ from sglang.srt.utils.device import is_gfx1250_supported
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_tpu = is_tpu()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
@@ -429,7 +430,30 @@ def apply_mhc_post_pre_boundary(
     norm_eps: Optional[float],
     *,
     fn_transpose: bool,
+    slot: str = "next",
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]]:
+    if _is_tpu:
+        from sglang.srt.models import deepseek_v4_mhc as mhc
+
+        fused = mhc.tpu_mhc_fused_post_pre(
+            layer_input,
+            residual,
+            post,
+            comb,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            rms_eps=rms_eps,
+            hc_eps=hc_eps,
+            hc_post_mult_value=hc_post_mult,
+            norm_eps=norm_eps,
+            sinkhorn_iters=sinkhorn_iters,
+            slot=slot,
+        )
+        if fused is None:
+            return None
+        return (*fused, True)
     # Try the aiter/Triton fused post+pre kernels first; if neither fires,
     # fall back to the TileLang fused kernel, else return None so the caller
     # runs the unfused hc_post + hc_pre sequence.
