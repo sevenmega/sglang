@@ -1523,11 +1523,24 @@ class DeepseekV2MoE(nn.Module):
             )
         if _tprof is not None:
             _tt0 = _tprof.mark("moe_routed", _tt0)
-        if (
-            not _is_cuda
-            and not _is_musa
-            and not _is_xpu
-            and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
+        tpu_fold_scale = (
+            _is_tpu
+            and defer_shared
+            and hidden_states.shape[0] > 0
+            and self.num_fused_shared_experts == 0
+            and not self._shared_expert_tp1
+            and not self._fuse_shared_experts_inside_sbo
+            and not skip_shared_experts
+            and not return_moe_output
+            and not leave_output_sum
+        )
+        if not tpu_fold_scale and (
+            (
+                not _is_cuda
+                and not _is_musa
+                and not _is_xpu
+                and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
+            )
             or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
             final_hidden_states *= self.routed_scaling_factor
@@ -1555,13 +1568,26 @@ class DeepseekV2MoE(nn.Module):
                 shared_is_replicated=self._shared_expert_tp1,
             )
 
-        final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
-            self.experts,
-            final_hidden_states,
-            None if self._shared_expert_tp1 else shared_output,
-            self.routed_scaling_factor,
+        if tpu_fold_scale:
+            # Scale folded into the add: one kernel instead of mul + add.
+            final_hidden_states = shared_output.add_(
+                final_hidden_states, alpha=self.routed_scaling_factor
+            )
+        else:
+            final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
+                self.experts,
+                final_hidden_states,
+                None if self._shared_expert_tp1 else shared_output,
+                self.routed_scaling_factor,
+            )
+        if _tprof is not None:
+            _tt0 = _tprof.mark("moe_add", _tt0)
+        final_hidden_states = self._finalize_normal_output(
+            final_hidden_states, shared_output
         )
-        return self._finalize_normal_output(final_hidden_states, shared_output)
+        if _tprof is not None:
+            _tprof.mark("moe_finalize", _tt0)
+        return final_hidden_states
 
     def _adds_replicated_output(self) -> bool:
         """Whether this rank adds the replicated TP1 shared-expert output."""

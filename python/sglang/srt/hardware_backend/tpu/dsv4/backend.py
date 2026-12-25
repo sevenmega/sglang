@@ -845,11 +845,21 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             req_slots_t[:, None] * cols + (j * page_size)[None, :]
         ]
         dbt = (full // page_size).to(torch.int32).contiguous()
+        sbs = _FUSED_COMP_SBS
+        max_sb = (cols + sbs - 1) // sbs
+        wblk = (pos32 // sbs).to(torch.int64)
+        woff = (pos32 % sbs).to(torch.int32)
+        row_off = torch.arange(batch, dtype=torch.int64, device=dev) * max_sb
+        blk_sel = row_off + wblk
         fmeta = dict(
             pos32=pos32,
             ones=ones,
             dbt=dbt,
             max_dst_blocks=max_dst_blocks,
+            sbs=sbs,
+            max_sb=max_sb,
+            woff=woff,
+            blk_sel=blk_sel,
             rope={},
         )
         meta["fused"] = fmeta
@@ -1079,7 +1089,8 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         self._fused_ensure_capacity(fstate, need, dev)
         sbs = fstate["sbs"]
         window_blocks = fstate["window_blocks"]
-        max_sb = (cols + sbs - 1) // sbs
+        fmeta = self._fused_step_inputs(meta, forward_batch, segments, dev)
+        max_sb = fmeta["max_sb"]
         sbt_key = (tuple(req_slots), max_sb)
         if fstate["sbt_cache"] is not None and fstate["sbt_cache"][0] == sbt_key:
             sbt_d = fstate["sbt_cache"][1]
@@ -1100,15 +1111,9 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 return False
             slot_next[req_slot] = p
 
-        fmeta = self._fused_step_inputs(meta, forward_batch, segments, dev)
         pos32 = fmeta["pos32"]
-        wblk = (pos32 // sbs).to(torch.int64)
-        woff = (pos32 % sbs).to(torch.int32)
-        row_off = (
-            torch.arange(batch, dtype=torch.int64, device=dev) * max_sb
-        )
-        blk = sbt_d.reshape(-1)[row_off + wblk].to(torch.int32)
-        ssm = (blk * sbs + woff).to(torch.int32).contiguous()
+        blk = sbt_d.reshape(-1)[fmeta["blk_sel"]].to(torch.int32)
+        ssm = (blk * sbs + fmeta["woff"]).to(torch.int32).contiguous()
         sin_t, cos_t = self._fused_rope_tables(fmeta, compressor, ratio, dev)
         max_dst_blocks = fmeta["max_dst_blocks"]
         storage_block = page_size // ratio
