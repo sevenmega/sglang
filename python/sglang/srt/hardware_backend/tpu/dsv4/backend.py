@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 _DEV_TYPES = ("tpu", "privateuseone")
 _FUSED_COMP_SBS = 16
 _FUSED_COMP_MIN_CAP = 8
+_PREFILL_CHUNK_SEGS = 8
 
 
 class Dsv4TpuAttnBackend(AttentionBackend):
@@ -135,38 +136,102 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         mapping = self.token_to_kv_pool.full_to_swa_index_mapping
         sw = self.sliding_window
         rows_meta = {}
-        for seg in segments:
-            req_slot = seg["req_slot"]
-            for r, pos in zip(seg["rows"], seg["positions"]):
-                pos = int(pos)
-                kpos = torch.arange(
-                    pos, max(pos - sw + 1, 0) - 1, -1, dtype=torch.int64
+        if mode.is_decode_or_idle():
+            for seg in segments:
+                req_slot = seg["req_slot"]
+                for r, pos in zip(seg["rows"], seg["positions"]):
+                    pos = int(pos)
+                    kpos = torch.arange(
+                        pos, max(pos - sw + 1, 0) - 1, -1, dtype=torch.int64
+                    )
+                    full_loc = req_to_token[req_slot, kpos.to(dev)].long()
+                    swa_loc = (
+                        mapping[full_loc].long() if mapping is not None else full_loc
+                    )
+                    csa_thr = (pos + 1) // 4
+                    if csa_thr > 0:
+                        lp = torch.arange(csa_thr, dtype=torch.int64) * 4 + 3
+                        csa_slots = (
+                            req_to_token[req_slot, lp.to(dev)].long() // 4
+                        ).to(torch.int32)
+                    else:
+                        csa_slots = torch.empty(0, dtype=torch.int32, device=dev)
+                    hca_thr = (pos + 1) // 128
+                    if hca_thr > 0:
+                        lp = torch.arange(hca_thr, dtype=torch.int64) * 128 + 127
+                        hca_slots = (
+                            req_to_token[req_slot, lp.to(dev)].long() // 128
+                        ).to(torch.int32)
+                    else:
+                        hca_slots = None
+                    rows_meta[r] = dict(
+                        swa_loc=swa_loc.to(torch.int32),
+                        swa_valid=swa_loc.numel(),
+                        csa_slots=csa_slots,
+                        hca_slots=hca_slots,
+                    )
+        else:
+            # Extend: one gather for the whole window matrix per segment; the
+            # per-row entries are row views (padded window columns are masked
+            # by `swa_valid` in `forward`).
+            j = torch.arange(sw, dtype=torch.int64, device=dev)
+            for seg in segments:
+                req_slot = seg["req_slot"]
+                positions = seg["positions"]
+                if not positions:
+                    continue
+                pos_t = torch.tensor(positions, dtype=torch.int64, device=dev)
+                kpos = pos_t[:, None] - j[None, :]
+                valid = kpos >= 0
+                req_row = req_to_token[req_slot]
+                full_loc = (
+                    req_row.index_select(0, kpos.clamp(min=0).reshape(-1))
+                    .long()
+                    .view(len(positions), sw)
                 )
-                full_loc = req_to_token[req_slot, kpos.to(dev)].long()
-                swa_loc = (
-                    mapping[full_loc].long() if mapping is not None else full_loc
-                )
-                csa_thr = (pos + 1) // 4
-                if csa_thr > 0:
-                    lp = torch.arange(csa_thr, dtype=torch.int64) * 4 + 3
+                if mapping is not None:
+                    full_loc = mapping[full_loc].long()
+                swa_all = torch.where(
+                    valid, full_loc, torch.zeros_like(full_loc)
+                ).to(torch.int32)
+                max_pos = max(int(p) for p in positions)
+                max_csa = (max_pos + 1) // 4
+                if max_csa > 0:
+                    lp = torch.arange(max_csa, dtype=torch.int64, device=dev) * 4 + 3
+                    csa_all = (
+                        req_to_token[req_slot, lp].long() // 4
+                    ).to(torch.int32)
+                else:
+                    csa_all = None
+                max_hca = (max_pos + 1) // 128
+                if max_hca > 0:
+                    lp = torch.arange(max_hca, dtype=torch.int64, device=dev) * 128 + 127
+                    hca_all = (
+                        req_to_token[req_slot, lp].long() // 128
+                    ).to(torch.int32)
+                else:
+                    hca_all = None
+                empty = torch.empty(0, dtype=torch.int32, device=dev)
+                for i, (r, pos) in enumerate(zip(seg["rows"], positions)):
+                    pos = int(pos)
+                    csa_thr = (pos + 1) // 4
                     csa_slots = (
-                        req_to_token[req_slot, lp.to(dev)].long() // 4
-                    ).to(torch.int32)
-                else:
-                    csa_slots = torch.empty(0, dtype=torch.int32, device=dev)
-                hca_thr = (pos + 1) // 128
-                if hca_thr > 0:
-                    lp = torch.arange(hca_thr, dtype=torch.int64) * 128 + 127
+                        csa_all[:csa_thr]
+                        if csa_all is not None and csa_thr > 0
+                        else empty
+                    )
+                    hca_thr = (pos + 1) // 128
                     hca_slots = (
-                        req_to_token[req_slot, lp.to(dev)].long() // 128
-                    ).to(torch.int32)
-                else:
-                    hca_slots = None
-                rows_meta[r] = dict(
-                    swa_loc=swa_loc.to(torch.int32),
-                    csa_slots=csa_slots,
-                    hca_slots=hca_slots,
-                )
+                        hca_all[:hca_thr]
+                        if hca_all is not None and hca_thr > 0
+                        else None
+                    )
+                    rows_meta[r] = dict(
+                        swa_loc=swa_all[i],
+                        swa_valid=min(sw, pos + 1),
+                        csa_slots=csa_slots,
+                        hca_slots=hca_slots,
+                    )
         meta = dict(segments=segments, rows=rows_meta)
         if mode.is_decode():
             meta["mqa_decode"] = self._build_mqa_decode_inputs(
@@ -509,14 +574,12 @@ class Dsv4TpuAttnBackend(AttentionBackend):
 
         Requires every segment to start at position 0 with consecutive
         positions (the kernel folds logical blocks through a block table and
-        has no notion of a cached prefix), and batch <= 8 (kernel fixed-size
-        scalar arrays).
+        has no notion of a cached prefix). Batches larger than the kernel's
+        8-request launch limit are chunked by `_prefill_chunk_plan`.
         """
         if not meta.get("segments"):
             return None
         segments = meta["segments"]
-        if len(segments) > 8:
-            return None
         width = 0
         for seg in segments:
             pos = seg["positions"]
@@ -528,6 +591,147 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         if width == 0:
             return None
         return segments
+
+    def _prefill_chunk_plan(
+        self, meta, forward_batch, compress_ratio: int, positions, dev
+    ):
+        """Per-forward chunked launch args for `dsv4_mqa_prefill`.
+
+        The kernel reads at most 8 requests per launch (fixed-size scalar
+        arrays), so a larger batch is split into chunks of <= 8 segments.
+        Every input here depends only on positions and the pools, not on the
+        layer, and is cached in `meta` for all layers of the forward.
+        """
+        cache = meta.setdefault("prefill", {})
+        key = (compress_ratio, str(dev))
+        plan = cache.get(key)
+        if plan is not None:
+            return plan if plan is not False else None
+        segments = self._prefill_plan(meta, compress_ratio)
+        if segments is None:
+            cache[key] = False
+            return None
+        T_total = sum(len(seg["positions"]) for seg in segments)
+        swa_host = meta.get("swa_loc_host")
+        if swa_host is None:
+            swa_loc = self.get_swa_out_cache_loc(forward_batch)
+            swa_host = tpu_ops.to_host(swa_loc).to(torch.int64).tolist()
+            meta["swa_loc_host"] = swa_host
+        if len(swa_host) != T_total:
+            cache[key] = False
+            return None
+        # Blocks must be 64-slot aligned contiguous groups in the SWA pool.
+        blocks_per = []
+        for seg in segments:
+            n = len(seg["positions"])
+            blocks_per.append([seg, n, (n + 63) // 64, None])
+        row_off = 0
+        for ent in blocks_per:
+            seg, n = ent[0], ent[1]
+            row_slots = swa_host[row_off : row_off + n]
+            blocks = []
+            for b in range((n + 63) // 64):
+                base = row_slots[b * 64]
+                if base % 64 != 0:
+                    cache[key] = False
+                    return None
+                for p in range(b * 64, min((b + 1) * 64, n)):
+                    if row_slots[p] != base + (p - b * 64):
+                        cache[key] = False
+                        return None
+                blocks.append(base // 64)
+            ent[3] = blocks
+            row_off += n
+        ratio = compress_ratio
+        extra_width = 0
+        seg_extra = []
+        if compress_ratio in (4, 128):
+            for seg, n, _, _ in blocks_per:
+                extra_width = max(extra_width, n // ratio)
+            if extra_width > 512:
+                cache[key] = False
+                return None
+        if extra_width:
+            req_to_token = self.req_to_token_pool.req_to_token
+            j = torch.arange(extra_width, dtype=torch.int64, device=dev)
+            for seg, n, _, _ in blocks_per:
+                r = req_to_token[seg["req_slot"], :n].to(torch.int64)
+                lp = (j * ratio + ratio - 1).clamp(max=n - 1)
+                slots = (r.index_select(0, lp) // ratio).to(torch.int32)
+                thr = (
+                    torch.arange(n, dtype=torch.int64, device=dev) + 1
+                ) // ratio
+                mask = j[None, :] < thr[:, None]
+                seg_extra.append(
+                    torch.where(
+                        mask,
+                        slots[None, :].repeat(n, 1),
+                        torch.full(
+                            (n, extra_width), -1, dtype=torch.int32, device=dev
+                        ),
+                    ).contiguous()
+                )
+        pos_host = None
+        chunks = []
+        for ci in range(0, len(segments), _PREFILL_CHUNK_SEGS):
+            grp = list(range(ci, min(ci + _PREFILL_CHUNK_SEGS, len(segments))))
+            row_start = segments[grp[0]]["rows"][0]
+            row_end = segments[grp[-1]]["rows"][-1] + 1
+            chunk_blocks = max(blocks_per[i][2] for i in grp)
+            block_table = []
+            for i in grp:
+                blocks = blocks_per[i][3]
+                block_table.append(blocks + [blocks[-1]] * (chunk_blocks - len(blocks)))
+            chunk = dict(
+                row_start=row_start,
+                row_end=row_end,
+                extra_width=extra_width,
+                input_lengths=torch.tensor(
+                    [blocks_per[i][1] for i in grp],
+                    dtype=torch.int32,
+                    device=dev,
+                ),
+                cache_lengths=torch.zeros(
+                    len(grp), dtype=torch.int32, device=dev
+                ),
+                block_table=torch.tensor(
+                    block_table, dtype=torch.int32, device=dev
+                ),
+                save_slots=torch.tensor(
+                    swa_host[row_start:row_end], dtype=torch.int32, device=dev
+                ),
+            )
+            if extra_width:
+                parts = []
+                for i in grp:
+                    e = seg_extra[i]
+                    if e.shape[1] < extra_width:
+                        e = torch.cat(
+                            [
+                                e,
+                                torch.full(
+                                    (e.shape[0], extra_width - e.shape[1]),
+                                    -1,
+                                    dtype=torch.int32,
+                                    device=dev,
+                                ),
+                            ],
+                            dim=1,
+                        )
+                    parts.append(e)
+                chunk["e_idx"] = torch.cat(parts, dim=0).contiguous()
+                if pos_host is None:
+                    pos_host = tpu_ops.to_host(positions).to(torch.int64).tolist()
+                    meta["pos_host"] = pos_host
+                chunk["e_lens"] = torch.tensor(
+                    [(int(p) + 1) // ratio for p in pos_host[row_start:row_end]],
+                    dtype=torch.int32,
+                    device=dev,
+                )
+            chunks.append(chunk)
+        plan = dict(chunks=chunks, T=T_total)
+        cache[key] = plan
+        return plan
 
     def dsv4_prefill_forward(
         self,
@@ -543,17 +747,15 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         freqs_cis: torch.Tensor,
         csa_causal: bool = True,
     ) -> Optional[torch.Tensor]:
-        """Run one fused `dsv4_mqa_prefill` launch for a fresh extend batch.
+        """Run fused `dsv4_mqa_prefill` launches for a fresh extend batch.
 
         q is the pre-rope head-normalized query [T, H, 512] bf16 and kv the
         pre-rope normed key [T, 512] bf16. The op applies RoPE to both, scatters
         the roped keys into the SWA cache, attends over the causal 128-band +
-        compressed tier with sinks, and applies the inverse output RoPE.
+        compressed tier with sinks, and applies the inverse output RoPE. One
+        launch per chunk of at most 8 requests.
         """
         meta = self.forward_metadata or self._build_rows(forward_batch)
-        segments = self._prefill_plan(meta, compress_ratio)
-        if segments is None:
-            return None
         if (
             q.dim() != 3
             or q.dtype != torch.bfloat16
@@ -567,109 +769,52 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         if compress_ratio == 4 and not csa_causal:
             return None
         dev = q.device
-        swa_loc = self.get_swa_out_cache_loc(forward_batch)
-        if swa_loc.numel() != T:
-            return None
-        swa_host = tpu_ops.to_host(swa_loc).to(torch.int64).tolist()
-        if len(swa_host) != T:
-            return None
-        req_to_token = self.req_to_token_pool.req_to_token
-        blocks_per = []
-        rows_ok = True
-        max_blocks = 0
-        for seg in segments:
-            n = len(seg["positions"])
-            max_blocks = max(max_blocks, (n + 63) // 64)
-            blocks_per.append((seg, n))
-        block_table = [[0] * max_blocks for _ in range(len(segments))]
-        extra_width = 0
-        if compress_ratio in (4, 128):
-            ratio = compress_ratio
-            for seg, n in blocks_per:
-                extra_width = max(extra_width, ((n - 1) + 1) // ratio)
-            if extra_width > 512:
-                return None
-        extra_rows = [[-1] * extra_width for _ in range(T)] if extra_width else None
-        row_off = 0
-        for ri, (seg, n) in enumerate(blocks_per):
-            row_slots = swa_host[row_off : row_off + n]
-            # blocks must be 64-slot aligned groups in the SWA pool
-            for b in range((n + 63) // 64):
-                base = row_slots[b * 64]
-                if base % 64 != 0:
-                    rows_ok = False
-                    break
-                for p in range(b * 64, min((b + 1) * 64, n)):
-                    if row_slots[p] != base + (p - b * 64):
-                        rows_ok = False
-                        break
-                if not rows_ok:
-                    break
-                block_table[ri][b] = base // 64
-            if not rows_ok:
-                break
-            for b in range((n + 63) // 64, max_blocks):
-                block_table[ri][b] = block_table[ri][(n - 1) // 64]
-            if extra_width:
-                req_slot = seg["req_slot"]
-                row = tpu_ops.to_host(
-                    req_to_token[req_slot, :n].to(torch.int64)
-                ).tolist()
-                for i in range(n):
-                    thr = (i + 1) // compress_ratio
-                    if thr > extra_width:
-                        thr = extra_width
-                    if compress_ratio == 4:
-                        vals = [row[min(4 * j + 3, n - 1)] // 4 for j in range(thr)]
-                    else:
-                        vals = [row[min(128 * j + 127, n - 1)] // 128 for j in range(thr)]
-                    extra_rows[row_off + i][:thr] = vals
-            row_off += n
-        if not rows_ok:
-            return None
-        input_lengths = torch.tensor(
-            [n for _, n in blocks_per], dtype=torch.int32, device=dev
+        plan = self._prefill_chunk_plan(
+            meta, forward_batch, compress_ratio, positions, dev
         )
-        cache_lengths = torch.zeros(
-            len(segments), dtype=torch.int32, device=dev
-        )
-        block_table_t = torch.tensor(block_table, dtype=torch.int32, device=dev)
-        save_slots = torch.tensor(swa_host, dtype=torch.int32, device=dev)
-        cos, sin = tpu_ops.tiled_rope_tables_for_positions(
-            freqs_cis, positions, dev, torch.float32
-        )
-        q_fp32 = q.float().contiguous()
+        if plan is None or plan["T"] != T:
+            return None
+        rope_cache = meta.setdefault("prefill_rope", {})
+        rkey = (id(freqs_cis), freqs_cis._version)
+        cs = rope_cache.get(rkey)
+        if cs is None:
+            cs = tpu_ops.tiled_rope_tables_for_positions(
+                freqs_cis, positions, dev, torch.float32
+            )
+            rope_cache[rkey] = cs
+        cos, sin = cs
         swa_buf = self.token_to_kv_pool.get_swa_raw_buffer(layer_id)
         sink = attn_sink.float().contiguous()
-        e_args = (None, None, None)
-        if extra_width:
-            e_idx = torch.tensor(extra_rows, dtype=torch.int32, device=dev)
-            pos_host = tpu_ops.to_host(positions).to(torch.int64).tolist()
-            e_lens = torch.tensor(
-                [(int(p) + 1) // compress_ratio for p in pos_host],
-                dtype=torch.int32,
-                device=dev,
-            )
-            e_pool = self.token_to_kv_pool.get_extra_key_buffer_tpu(layer_id)
-            e_args = (e_idx, e_lens, e_pool)
-        out, _, _ = torch.ops.my_ops.dsv4_mqa_prefill(
-            q_fp32,
-            kv,
-            cos,
-            sin,
-            input_lengths,
-            cache_lengths,
-            save_slots,
-            block_table_t,
-            swa_buf,
-            sink,
-            e_args[0],
-            e_args[1],
-            e_args[2],
-            128,
-            extra_width,
-            float(scale),
+        e_pool = (
+            self.token_to_kv_pool.get_extra_key_buffer_tpu(layer_id)
+            if plan["chunks"][0]["extra_width"]
+            else None
         )
+        out = torch.empty_like(q)
+        for ch in plan["chunks"]:
+            a, b = ch["row_start"], ch["row_end"]
+            e_args = (None, None, None)
+            if ch["extra_width"]:
+                e_args = (ch["e_idx"], ch["e_lens"], e_pool)
+            o, _, _ = torch.ops.my_ops.dsv4_mqa_prefill(
+                q[a:b].float().contiguous(),
+                kv[a:b],
+                cos[a:b],
+                sin[a:b],
+                ch["input_lengths"],
+                ch["cache_lengths"],
+                ch["save_slots"],
+                ch["block_table"],
+                swa_buf,
+                sink,
+                e_args[0],
+                e_args[1],
+                e_args[2],
+                128,
+                ch["extra_width"],
+                float(scale),
+            )
+            out[a:b] = o
         return out
 
     # ---- compressor ----
@@ -894,48 +1039,38 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         self, fstate, row: int, req_slot: int, P: int, st: dict, sbt_d, ape_d
     ) -> bool:
         """Populate the fused state rows for a request entering the fused path
-        at position P from its host compressor state."""
+        at position P from its host compressor state, on device (no host
+        round trips: at batch 32 this runs per request per layer)."""
         ratio = fstate["ratio"]
         coff = fstate["coff"]
         head_dim = fstate["head_dim"]
         sbs = fstate["sbs"]
-        max_sb = sbt_d.shape[1]
         dev = fstate["state"].device
         state_flat = fstate["state"].view(-1, head_dim)
         sbt_row = sbt_d[row]
-        # Host state lives on the device; bring the pieces to the CPU for the
-        # per-token arithmetic and move only the final rows back.
         prior_kv = st["prior_kv"]
         prior_gate = st["prior_gate"]
         if prior_kv is not None:
             if prior_gate is None:
                 return False
-            prior_kv = prior_kv.detach().cpu().reshape(-1, head_dim)
-            prior_gate = prior_gate.detach().cpu().reshape(-1, head_dim)
+            prior_kv = prior_kv.detach().reshape(-1, head_dim)
+            prior_gate = prior_gate.detach().reshape(-1, head_dim)
             if prior_kv.shape[0] != ratio or prior_gate.shape[0] != ratio:
                 return False
         buf_kv = st["buf_kv"]
         buf_gate = st["buf_gate"]
-        if buf_kv is not None:
-            buf_kv = buf_kv.detach().cpu()
-            buf_gate = buf_gate.detach().cpu()
         buf_start = st["buf_start"]
         buf_len = 0 if buf_kv is None else buf_kv.shape[0]
         if buf_len > 0 and buf_start + buf_len != P:
             return False
-        ape_cpu = ape_d.cpu()
 
-        def state_slots(positions):
-            pos_t = torch.tensor(positions, dtype=torch.int32, device=dev)
-            wblk = (pos_t // sbs).to(torch.int32)
-            woff = (pos_t % sbs).to(torch.int32)
-            blk = sbt_row.index_select(0, wblk).to(torch.int64)
-            return (blk * sbs + woff.to(torch.int64)).to(torch.int64)
-
-        def write(positions, chan_vals):
-            if not positions:
+        def write(pos_t, chan_vals):
+            if pos_t.numel() == 0:
                 return
-            slots = state_slots(positions)
+            wblk = (pos_t // sbs).to(torch.int32)
+            woff = (pos_t % sbs).to(torch.int64)
+            blk = sbt_row.index_select(0, wblk).to(torch.int64)
+            slots = blk * sbs + woff
             for c, vals in chan_vals:
                 idx = (slots * (2 * coff) + c).to(torch.int32)
                 state_flat[idx] = vals.to(device=dev, dtype=torch.float32)
@@ -943,28 +1078,34 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         if ratio == 4:
             # Older window group [B-7..B-4]: Ca only (gate already biased).
             if prior_kv is not None:
-                # Older window group of the next closing window at boundary B.
                 B = ((P + ratio) // ratio) * ratio - 1
-                prior_pos = [B - 2 * ratio + 1 + i for i in range(ratio)]
-                keep = [i for i, p in enumerate(prior_pos) if p >= 0]
-                if keep:
+                first = B - 2 * ratio + 1
+                start = max(0, -first)
+                n_keep = ratio - start
+                if n_keep > 0:
+                    pos_t = (
+                        torch.arange(n_keep, dtype=torch.int32, device=dev)
+                        + (first + start)
+                    )
                     write(
-                        [prior_pos[i] for i in keep],
+                        pos_t,
                         [
-                            (0, prior_kv[keep]),
-                            (2, prior_gate[keep]),
+                            (0, prior_kv[start:]),
+                            (2, prior_gate[start:]),
                         ],
                     )
             if buf_len > 0:
-                pos_list = list(range(buf_start, P))
                 if buf_kv.shape[1] != 2 * head_dim:
                     return False
-                p_t = torch.tensor(pos_list, dtype=torch.long)
-                ape_r = ape_cpu[p_t % ratio]
+                pos_t = (
+                    torch.arange(buf_len, dtype=torch.int32, device=dev)
+                    + buf_start
+                )
+                ape_r = ape_d.index_select(0, (pos_t % ratio).to(torch.int32))
                 gate_ca = buf_gate[:, :head_dim].float() + ape_r[:, :head_dim]
                 gate_cb = buf_gate[:, head_dim:].float() + ape_r[:, head_dim:]
                 write(
-                    pos_list,
+                    pos_t,
                     [
                         (0, buf_kv[:, :head_dim]),
                         (1, buf_kv[:, head_dim:]),
@@ -974,14 +1115,16 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 )
         else:
             if buf_len > 0:
-                pos_list = list(range(buf_start, P))
                 if buf_kv.shape[1] != head_dim:
                     return False
-                p_t = torch.tensor(pos_list, dtype=torch.long)
-                ape_r = ape_cpu[p_t % ratio]
+                pos_t = (
+                    torch.arange(buf_len, dtype=torch.int32, device=dev)
+                    + buf_start
+                )
+                ape_r = ape_d.index_select(0, (pos_t % ratio).to(torch.int32))
                 gate = buf_gate.float() + ape_r
                 write(
-                    pos_list,
+                    pos_t,
                     [
                         (0, buf_kv),
                         (1, gate),
@@ -1688,7 +1831,11 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             )
             for r in rows:
                 rm = meta_rows[r]
-                k_swa = swa_buf.index_select(0, rm["swa_loc"])  # [w, D]
+                swa_loc = rm["swa_loc"]
+                swa_valid = rm.get("swa_valid")
+                if swa_valid is not None and swa_valid < swa_loc.numel():
+                    swa_loc = swa_loc[:swa_valid]
+                k_swa = swa_buf.index_select(0, swa_loc)  # [w, D]
                 keys_list = [k_swa]
                 if compress_ratio == 128:
                     hca_slots = rm["hca_slots"]
