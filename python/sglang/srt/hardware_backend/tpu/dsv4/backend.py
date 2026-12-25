@@ -298,9 +298,15 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         if info["win_idx"].shape[0] != T:
             return None
         dev = q.device
-        cos, sin = tpu_ops.tiled_rope_tables_for_positions(
-            freqs_cis, positions, dev, torch.bfloat16
-        )
+        rope_cache = info.setdefault("rope", {})
+        rkey = (id(freqs_cis), freqs_cis._version)
+        tab = rope_cache.get(rkey)
+        if tab is None:
+            tab = tpu_ops.tiled_rope_tables_for_positions(
+                freqs_cis, positions, dev, torch.bfloat16
+            )
+            rope_cache[rkey] = tab
+        cos, sin = tab
         swa_buf = self.token_to_kv_pool.get_swa_raw_buffer(layer_id)
         extra_args = (None, None, None)
         if compress_ratio == 128:
@@ -322,9 +328,14 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         out = torch.empty(T, H, D, dtype=torch.bfloat16, device=dev)
         extra_lens = None
         if extra_args[0] is not None:
-            extra_lens = torch.full(
-                (T,), extra_args[0].shape[1], dtype=torch.int32, device=dev
-            )
+            width = extra_args[0].shape[1]
+            lens_cache = info.setdefault("extra_lens", {})
+            extra_lens = lens_cache.get(width)
+            if extra_lens is None:
+                extra_lens = torch.full(
+                    (T,), width, dtype=torch.int32, device=dev
+                )
+                lens_cache[width] = extra_lens
         torch.ops.my_ops.mqa_single_attention(
             out,
             q.contiguous(),
