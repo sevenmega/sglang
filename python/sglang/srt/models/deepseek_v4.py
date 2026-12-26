@@ -2458,12 +2458,22 @@ class MQALayer(MqaAttentionBase):
             float(self.eps),
         )
         _t0 = _prof.mark("fused_qkv", _t0)
+        q_lora = None
+        if self.indexer is not None and self._tpu_indexer_needs_scores(attn_backend):
+            # The fused op keeps q_lora internal; recompute the normalized value
+            # the indexer scores against (long context only).
+            if self.fuse_wqa_wkv:
+                q_lora, _ = self.wqkv_a(x)
+                q_lora = q_lora[..., : self.q_lora_rank]
+            else:
+                q_lora, _ = self.wq_a(x)
+            q_lora = self.q_norm(q_lora)
         mqa_mode = attn_backend.tpu_mqa_mode(forward_batch, self.compress_ratio)
         if mqa_mode is not None:
             # The op does its own RoPE and cache write; hand it the normed
             # pre-rope projections.
             self._tpu_mqa_mode = mqa_mode
-            return q_out, kv_out, None
+            return q_out, kv_out, q_lora
         q = tpu_ops.rope_interleaved_positions(
             q_out, self.freqs_cis, positions, self.qk_rope_head_dim
         )
@@ -2494,14 +2504,6 @@ class MQALayer(MqaAttentionBase):
         buf = get_token_to_kv_pool().get_swa_raw_buffer(self.layer_id)
         buf[swa_loc.to(torch.int32)] = kv
         _prof.mark("kv_store", _t0)
-        q_lora = None
-        if self.indexer is not None and self._tpu_indexer_needs_scores(attn_backend):
-            if self.fuse_wqa_wkv:
-                q_lora, _ = self.wqkv_a(x)
-                q_lora = q_lora[..., : self.q_lora_rank]
-            else:
-                q_lora, _ = self.wq_a(x)
-            q_lora = self.q_norm(q_lora)
         return q, None, q_lora
 
     def _forward_prepare_compressors(

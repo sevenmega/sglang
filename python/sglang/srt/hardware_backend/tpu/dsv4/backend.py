@@ -53,6 +53,10 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         # Per-layer selected CSA entries (slots) for the current forward:
         # layer_id -> list over rows of int32 slot lists, or None.
         self._c4_selection: Dict[int, List[Optional[torch.Tensor]]] = {}
+        # Dense per-layer top-k CSA selection [T, K] int32 (-1 padded) for the
+        # fused prefill/decode ops when the causal set exceeds index_topk.
+        self._c4_dense: Dict[int, torch.Tensor] = {}
+        self._c4_dense_lens: Dict[int, torch.Tensor] = {}
         self._forward_rows: Optional[dict] = None
         # (id(freqs_cis), version, device) -> (rows, cos_tab, sin_tab) bf16 dup tables
         self._win_tables: Dict[tuple, tuple] = {}
@@ -64,6 +68,8 @@ class Dsv4TpuAttnBackend(AttentionBackend):
     def init_forward_metadata(self, forward_batch) -> None:
         self.forward_metadata = self._build_rows(forward_batch)
         self._c4_selection = {}
+        self._c4_dense = {}
+        self._c4_dense_lens = {}
 
     def get_swa_out_cache_loc(self, forward_batch) -> torch.Tensor:
         out_loc = forward_batch.out_cache_loc
@@ -267,7 +273,7 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             return None
         csa_w = max(((p + 1) // 4 for p in pos_list), default=0)
         hca_w = max(((p + 1) // 128 for p in pos_list), default=0)
-        if csa_w > 512 or hca_w > 512:
+        if hca_w > 512:
             return None
         dev = self.device
         if positions is None:
@@ -315,7 +321,7 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 torch.int32
             )
 
-        csa_idx = tier_idx(4, csa_w)
+        csa_idx = tier_idx(4, csa_w) if csa_w <= 512 else None
         hca_idx = tier_idx(128, hca_w)
         total = torch.tensor([T], dtype=torch.int32, device=dev)
         return dict(
@@ -384,6 +390,11 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 )
         elif compress_ratio == 4:
             e_idx = info["csa_idx"]
+            if e_idx is None:
+                # Long context: the per-layer top-k selection from the indexer.
+                e_idx = self._c4_dense.get(layer_id)
+                if e_idx is None:
+                    return None
             if e_idx is not None:
                 extra_args = (
                     e_idx,
@@ -552,7 +563,11 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             return None
         if self.sliding_window != 128 or compress_ratio not in (0, 4, 128):
             return None
-        if compress_ratio == 4 and self._c4_needs_scores(forward_batch):
+        if (
+            compress_ratio == 4
+            and self._c4_needs_scores(forward_batch)
+            and self.index_topk > 512
+        ):
             return None
         mode = forward_batch.forward_mode
         meta = self.forward_metadata or self._build_rows(forward_batch)
@@ -644,14 +659,31 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             row_off += n
         ratio = compress_ratio
         extra_width = 0
+        dense_sel = False
         seg_extra = []
-        if compress_ratio in (4, 128):
+        if compress_ratio == 4 and self._c4_needs_scores(forward_batch):
+            # Long context: every row's compressed tier is the indexer's
+            # top-k selection (threaded per layer from `_c4_dense`), capped at
+            # the kernel's EXTRA_MAX.
+            max_thr = max(
+                (
+                    max(((int(p) + 1) // ratio for p in seg["positions"]), default=0)
+                    for seg in segments
+                ),
+                default=0,
+            )
+            extra_width = min(self.index_topk, max_thr)
+            if extra_width <= 0 or extra_width > 512:
+                cache[key] = False
+                return None
+            dense_sel = True
+        elif compress_ratio in (4, 128):
             for seg, n, _, _ in blocks_per:
                 extra_width = max(extra_width, n // ratio)
             if extra_width > 512:
                 cache[key] = False
                 return None
-        if extra_width:
+        if extra_width and not dense_sel:
             req_to_token = self.req_to_token_pool.req_to_token
             j = torch.arange(extra_width, dtype=torch.int64, device=dev)
             for seg, n, _, _ in blocks_per:
@@ -686,6 +718,7 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 row_start=row_start,
                 row_end=row_end,
                 extra_width=extra_width,
+                dense_sel=dense_sel,
                 input_lengths=torch.tensor(
                     [blocks_per[i][1] for i in grp],
                     dtype=torch.int32,
@@ -702,32 +735,42 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                 ),
             )
             if extra_width:
-                parts = []
-                for i in grp:
-                    e = seg_extra[i]
-                    if e.shape[1] < extra_width:
-                        e = torch.cat(
-                            [
-                                e,
-                                torch.full(
-                                    (e.shape[0], extra_width - e.shape[1]),
-                                    -1,
-                                    dtype=torch.int32,
-                                    device=dev,
-                                ),
-                            ],
-                            dim=1,
-                        )
-                    parts.append(e)
-                chunk["e_idx"] = torch.cat(parts, dim=0).contiguous()
                 if pos_host is None:
                     pos_host = tpu_ops.to_host(positions).to(torch.int64).tolist()
                     meta["pos_host"] = pos_host
-                chunk["e_lens"] = torch.tensor(
-                    [(int(p) + 1) // ratio for p in pos_host[row_start:row_end]],
-                    dtype=torch.int32,
-                    device=dev,
-                )
+                if dense_sel:
+                    chunk["e_lens"] = torch.tensor(
+                        [
+                            min((int(p) + 1) // ratio, extra_width)
+                            for p in pos_host[row_start:row_end]
+                        ],
+                        dtype=torch.int32,
+                        device=dev,
+                    )
+                else:
+                    parts = []
+                    for i in grp:
+                        e = seg_extra[i]
+                        if e.shape[1] < extra_width:
+                            e = torch.cat(
+                                [
+                                    e,
+                                    torch.full(
+                                        (e.shape[0], extra_width - e.shape[1]),
+                                        -1,
+                                        dtype=torch.int32,
+                                        device=dev,
+                                    ),
+                                ],
+                                dim=1,
+                            )
+                        parts.append(e)
+                    chunk["e_idx"] = torch.cat(parts, dim=0).contiguous()
+                    chunk["e_lens"] = torch.tensor(
+                        [(int(p) + 1) // ratio for p in pos_host[row_start:row_end]],
+                        dtype=torch.int32,
+                        device=dev,
+                    )
             chunks.append(chunk)
         plan = dict(chunks=chunks, T=T_total)
         cache[key] = plan
@@ -790,12 +833,20 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             if plan["chunks"][0]["extra_width"]
             else None
         )
+        dense_sel = None
+        if plan["chunks"][0].get("dense_sel"):
+            dense_sel = self._c4_dense.get(layer_id)
+            if dense_sel is None:
+                return None
+            if dense_sel.shape[1] != plan["chunks"][0]["extra_width"]:
+                return None
         out = torch.empty_like(q)
         for ch in plan["chunks"]:
             a, b = ch["row_start"], ch["row_end"]
             e_args = (None, None, None)
             if ch["extra_width"]:
-                e_args = (ch["e_idx"], ch["e_lens"], e_pool)
+                e_idx = dense_sel[a:b].contiguous() if dense_sel is not None else ch["e_idx"]
+                e_args = (e_idx, ch["e_lens"], e_pool)
             o, _, _ = torch.ops.my_ops.dsv4_mqa_prefill(
                 q[a:b].float().contiguous(),
                 kv[a:b],
@@ -1748,6 +1799,13 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         n_heads = q.shape[1]
         index_pool = self.token_to_kv_pool.get_index_k_buffer_tpu(layer_id)
         req_to_token = self.req_to_token_pool.req_to_token
+        # Dense [T, K] selection (physical slot ids, -1 padded) consumed by the
+        # fused prefill/decode ops; also the per-row fallback source.
+        K = index_topk
+        T_total = x.shape[0]
+        dense_cpu = torch.full((T_total, K), -1, dtype=torch.int32)
+        lens_cpu = torch.zeros(T_total, dtype=torch.int32)
+        score_chunk = 512
         for seg in segments:
             rows = seg["rows"]
             seg_pos = seg["positions"]
@@ -1755,44 +1813,74 @@ class Dsv4TpuAttnBackend(AttentionBackend):
             thresholds = [(p + 1) // ratio for p in seg_pos]
             max_w = max(thresholds) if thresholds else 0
             if max_w <= 0:
-                for r in rows:
-                    selection[r] = empty
                 continue
-            if ratio == 4 and max_w <= index_topk:
-                for i, r in enumerate(rows):
-                    selection[r] = meta_rows[r]["csa_slots"][: thresholds[i]]
-                continue
-            last_positions = torch.arange(max_w, dtype=torch.int64) * ratio + (ratio - 1)
+            thr_t = torch.tensor(thresholds, dtype=torch.int64)
+            lens_row = torch.clamp(thr_t, max=K).to(torch.int32)
+            rows_t = torch.tensor(rows, dtype=torch.long)
+            lens_cpu[rows_t] = lens_row
+            last_positions = (
+                torch.arange(max_w, dtype=torch.int64) * ratio + (ratio - 1)
+            )
             last_positions = last_positions.to(self.device)
             full_loc = req_to_token[req_slot, last_positions].to(torch.int64)
-            slots = full_loc // ratio
-            keys = index_pool.index_select(0, slots)  # [max_w, 128] bf16
-            keys_t = keys.t()
-            w_seg = weights[rows].float().squeeze(-1)  # [n, H]
+            slots = full_loc // ratio  # [max_w]
+            slots_cpu = tpu_ops.to_host(slots.to(torch.int32)).to(torch.int64)
             n_rows = len(rows)
-            q_flat = q[rows].reshape(n_rows * n_heads, -1).bfloat16()
-            s = torch.matmul(q_flat, keys_t).float().view(n_rows, n_heads, max_w)
-            # weight_scale (softmax_scale * n_heads**-0.5) is already folded
-            # into `weights` by the indexer Q path.
-            scores = (F.relu(s) * w_seg.unsqueeze(-1)).sum(dim=1)
-            # Host top-k only for long contexts where the causal set exceeds
-            # the index_topk budget.
-            scores_h = tpu_ops.to_host(scores)
-            slots_h = tpu_ops.to_host(slots).tolist()
-            for i, r in enumerate(rows):
-                thr = thresholds[i]
-                row_scores = scores_h[i, :thr].clone()
-                if thr <= index_topk:
-                    sel = torch.arange(thr, dtype=torch.int64)
-                else:
-                    _, idx = torch.topk(row_scores, index_topk, dim=-1, sorted=False)
-                    sel = idx.to(torch.int64)
-                selection[r] = torch.tensor(
-                    [slots_h[int(j)] for j in sel.tolist()],
-                    dtype=torch.int32,
-                    device=self.device,
+            need = thr_t > index_topk
+            if bool(need.any()):
+                need_idx = [i for i in range(n_rows) if bool(need[i])]
+                need_rows = [rows[i] for i in need_idx]
+                keys_t = index_pool.index_select(0, slots).t()  # [D, max_w]
+                q_need = q[need_rows]  # [n_need, H, D]
+                w_need = weights[need_rows].float().squeeze(-1)  # [n_need, H]
+                n_need = len(need_rows)
+                parts = []
+                for c0 in range(0, n_need, score_chunk):
+                    c1 = min(c0 + score_chunk, n_need)
+                    q_c = q_need[c0:c1].contiguous().reshape(
+                        (c1 - c0) * n_heads, -1
+                    )
+                    # weight_scale (softmax_scale * n_heads**-0.5) is already
+                    # folded into `weights` by the indexer Q path.
+                    s = torch.matmul(q_c, keys_t).float().view(
+                        c1 - c0, n_heads, max_w
+                    )
+                    sc = (F.relu(s) * w_need[c0:c1].unsqueeze(-1)).sum(dim=1)
+                    parts.append(sc)
+                scores_dev = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
+                scores_h = tpu_ops.to_host(scores_dev)  # CPU [n_need, max_w]
+                thr_need = thr_t[need]
+                jw = torch.arange(max_w, dtype=torch.int64)
+                masked = scores_h.masked_fill(
+                    jw[None, :] >= thr_need[:, None], float("-inf")
                 )
-        self._c4_selection[layer_id] = selection
+                kk = min(K, max_w)
+                idx = torch.topk(masked, kk, dim=-1, sorted=False).indices
+                valid = idx < thr_need[:, None]
+                phys = slots_cpu[idx.clamp(max=max_w - 1)]
+                phys = torch.where(
+                    valid, phys, torch.full_like(phys, -1)
+                ).to(torch.int32)
+                seg_dense = torch.full((n_need, K), -1, dtype=torch.int32)
+                seg_dense[:, :kk] = phys
+                dense_cpu[torch.tensor(need_rows, dtype=torch.long)] = seg_dense
+            causal = ~need
+            if bool(causal.any()):
+                causal_rows = [rows[i] for i in range(n_rows) if bool(causal[i])]
+                m = min(K, max_w)
+                sl = torch.full((K,), -1, dtype=torch.int64)
+                sl[:m] = slots_cpu[:m]
+                thr_c = thr_t[causal]
+                js = torch.arange(K, dtype=torch.int64)
+                block = torch.where(
+                    js[None, :] < thr_c[:, None],
+                    sl[None, :].expand(thr_c.numel(), -1),
+                    torch.full((thr_c.numel(), K), -1, dtype=torch.int64),
+                ).to(torch.int32)
+                dense_cpu[torch.tensor(causal_rows, dtype=torch.long)] = block
+        self._c4_dense[layer_id] = dense_cpu.to(self.device)
+        self._c4_dense_lens[layer_id] = lens_cpu
+        self._c4_selection[layer_id] = None
 
     # ---- attention ----
 
@@ -1822,6 +1910,8 @@ class Dsv4TpuAttnBackend(AttentionBackend):
         swa_buf = self.token_to_kv_pool.get_swa_raw_buffer(layer_id)
         out = torch.zeros_like(q)
         sel_all = self._c4_selection.get(layer_id) if compress_ratio == 4 else None
+        dense_all = self._c4_dense.get(layer_id) if compress_ratio == 4 else None
+        dense_lens = self._c4_dense_lens.get(layer_id) if compress_ratio == 4 else None
         for seg in segments:
             rows = seg["rows"]
             c_pool = (
@@ -1841,8 +1931,14 @@ class Dsv4TpuAttnBackend(AttentionBackend):
                     hca_slots = rm["hca_slots"]
                     if hca_slots is not None and hca_slots.numel() > 0:
                         keys_list.append(c_pool.index_select(0, hca_slots))
-                elif compress_ratio == 4 and sel_all is not None:
-                    sel = sel_all[r]
+                elif compress_ratio == 4 and (
+                    sel_all is not None or dense_all is not None
+                ):
+                    if sel_all is not None:
+                        sel = sel_all[r]
+                    else:
+                        l = int(dense_lens[r])
+                        sel = dense_all[r, :l] if l > 0 else None
                     if sel is not None and sel.numel() > 0:
                         keys_list.append(c_pool.index_select(0, sel))
                 keys = torch.cat(keys_list, dim=0)  # [K, D]
